@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { EnvironmentConfigurationError } from '@/lib/config/env';
+import { ObjectStorageError } from '@/lib/storage/s3Adapter';
 
 export function assertSameOriginMutation(request: Request): NextResponse | null {
   const method = request.method.toUpperCase();
@@ -69,6 +70,21 @@ export function toSafeApiErrorResponse(
     return NextResponse.json(
       { error: err.message, code: 'UNAUTHORIZED' },
       { status: 401 },
+    );
+  }
+
+  if (err instanceof ObjectStorageError) {
+    const status =
+      err.code === 'STORAGE_UNAVAILABLE'
+        ? 503
+        : err.code === 'NOT_FOUND'
+          ? 404
+          : err.code === 'INVALID_KEY'
+            ? 400
+            : 502;
+    return NextResponse.json(
+      { error: err.message, code: err.code },
+      { status },
     );
   }
 

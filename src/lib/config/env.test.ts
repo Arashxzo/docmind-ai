@@ -52,7 +52,7 @@ test('getAuthConfig validates BETTER_AUTH_SECRET length and trusted origins', ()
   assert.ok(config.trustedOrigins.includes('https://*.run.app'));
 });
 
-test('getS3Config validates required bucket/keys and defaults forcePathStyle for custom endpoints', () => {
+test('getS3Config validates required bucket/keys and defaults forcePathStyle for RustFS and custom endpoints', () => {
   assert.throws(
     () => getS3Config({}),
     (err: unknown) =>
@@ -62,16 +62,29 @@ test('getS3Config validates required bucket/keys and defaults forcePathStyle for
       err.missingVars.includes('S3_SECRET_ACCESS_KEY'),
   );
 
-  const minio = getS3Config({
+  const rustfs = getS3Config({
     S3_ENDPOINT: 'http://localhost:9000',
     S3_BUCKET: 'docmind-pdfs',
-    S3_ACCESS_KEY_ID: 'minio_key',
-    S3_SECRET_ACCESS_KEY: 'minio_secret',
+    S3_ACCESS_KEY_ID: 'docmind_rustfs',
+    S3_SECRET_ACCESS_KEY: 'docmind_rustfs_dev_secret',
   });
 
-  assert.equal(minio.endpoint, 'http://localhost:9000');
-  assert.equal(minio.region, 'us-east-1');
-  assert.equal(minio.forcePathStyle, true);
+  assert.equal(rustfs.endpoint, 'http://localhost:9000');
+  assert.equal(rustfs.region, 'us-east-1');
+  assert.equal(rustfs.bucket, 'docmind-pdfs');
+  assert.equal(rustfs.forcePathStyle, true);
+
+  const r2 = getS3Config({
+    S3_ENDPOINT: 'https://account-id.r2.cloudflarestorage.com',
+    S3_REGION: 'auto',
+    S3_BUCKET: 'docmind-prod',
+    S3_ACCESS_KEY_ID: 'r2_key',
+    S3_SECRET_ACCESS_KEY: 'r2_secret',
+    S3_FORCE_PATH_STYLE: 'true',
+  });
+  assert.equal(r2.endpoint, 'https://account-id.r2.cloudflarestorage.com');
+  assert.equal(r2.region, 'auto');
+  assert.equal(r2.forcePathStyle, true);
 
   const aws = getS3Config({
     S3_REGION: 'eu-central-1',

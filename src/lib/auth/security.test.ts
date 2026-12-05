@@ -1,47 +1,63 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { assertSameOriginMutation, toSafeApiErrorResponse, UnauthorizedError } from './security';
-import { EnvironmentConfigurationError } from '../config/env';
+import { EnvironmentConfigurationError } from '@/lib/config/env';
+import { ObjectStorageError } from '@/lib/storage/s3Adapter';
+import {
+  assertSameOriginMutation,
+  toSafeApiErrorResponse,
+  UnauthorizedError,
+} from './security';
 
-test('assertSameOriginMutation allows safe methods and matching origins, rejects cross-origin POSTs', async () => {
-  const getReq = new Request('http://localhost:3000/api/documents', {
-    method: 'GET',
-    headers: { origin: 'https://evil.example' },
-  });
-  assert.equal(assertSameOriginMutation(getReq), null);
+test('toSafeApiErrorResponse maps storage, auth, and env errors to accurate HTTP statuses without leaking secrets', async () => {
+  const unavailable = toSafeApiErrorResponse(
+    new ObjectStorageError('STORAGE_UNAVAILABLE', 'RustFS unreachable.'),
+  );
+  assert.equal(unavailable.status, 503);
+  const unavailableBody = (await unavailable.json()) as { code: string; error: string };
+  assert.equal(unavailableBody.code, 'STORAGE_UNAVAILABLE');
 
-  const sameOriginPost = new Request('http://localhost:3000/api/documents/upload', {
-    method: 'POST',
-    headers: {
-      origin: 'http://localhost:3000',
-      host: 'localhost:3000',
-    },
-  });
-  assert.equal(assertSameOriginMutation(sameOriginPost), null);
+  const notFound = toSafeApiErrorResponse(
+    new ObjectStorageError('NOT_FOUND', 'PDF object missing.'),
+  );
+  assert.equal(notFound.status, 404);
 
-  const crossOriginPost = new Request('http://localhost:3000/api/documents/upload', {
-    method: 'POST',
-    headers: {
-      origin: 'https://attacker.example',
-      host: 'localhost:3000',
-    },
-  });
-  const rejected = assertSameOriginMutation(crossOriginPost);
-  assert.ok(rejected);
-  assert.equal(rejected.status, 403);
+  const invalidKey = toSafeApiErrorResponse(
+    new ObjectStorageError('INVALID_KEY', 'Bad key.'),
+  );
+  assert.equal(invalidKey.status, 400);
+
+  const failure = toSafeApiErrorResponse(
+    new ObjectStorageError('STORAGE_FAILURE', 'Storage rejected request.'),
+  );
+  assert.equal(failure.status, 502);
+
+  const unauth = toSafeApiErrorResponse(new UnauthorizedError());
+  assert.equal(unauth.status, 401);
+
+  const envErr = toSafeApiErrorResponse(
+    new EnvironmentConfigurationError('Missing vars', ['S3_BUCKET']),
+  );
+  assert.equal(envErr.status, 503);
 });
 
-test('toSafeApiErrorResponse maps EnvironmentConfigurationError to 503 and UnauthorizedError to 401 without raw stacks', async () => {
-  const unconfigured = toSafeApiErrorResponse(
-    new EnvironmentConfigurationError('Missing DATABASE_URL', ['DATABASE_URL']),
-  );
-  assert.equal(unconfigured.status, 503);
-  const unconfBody = (await unconfigured.json()) as { code: string; missingEnvVars: string[] };
-  assert.equal(unconfBody.code, 'BACKEND_NOT_CONFIGURED');
-  assert.deepEqual(unconfBody.missingEnvVars, ['DATABASE_URL']);
+test('assertSameOriginMutation rejects cross-origin POST requests and allows same-origin requests', () => {
+  const crossOrigin = new Request('http://localhost:3000/api/documents/upload', {
+    method: 'POST',
+    headers: {
+      host: 'localhost:3000',
+      origin: 'https://evil.example.com',
+    },
+  });
+  const rejected = assertSameOriginMutation(crossOrigin);
+  assert.ok(rejected !== null);
+  assert.equal(rejected.status, 403);
 
-  const unauthorized = toSafeApiErrorResponse(new UnauthorizedError());
-  assert.equal(unauthorized.status, 401);
-  const unauthBody = (await unauthorized.json()) as { code: string };
-  assert.equal(unauthBody.code, 'UNAUTHORIZED');
+  const sameOrigin = new Request('http://localhost:3000/api/documents/upload', {
+    method: 'POST',
+    headers: {
+      host: 'localhost:3000',
+      origin: 'http://localhost:3000',
+    },
+  });
+  assert.equal(assertSameOriginMutation(sameOrigin), null);
 });

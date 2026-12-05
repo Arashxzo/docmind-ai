@@ -1,6 +1,8 @@
 import {
+  CreateBucketCommand,
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadBucketCommand,
   HeadObjectCommand,
   PutObjectCommand,
   S3Client,
@@ -8,6 +10,7 @@ import {
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import type { S3StorageConfig } from '@/lib/config/env';
 import type {
+  EnsureBucketResult,
   HeadObjectResult,
   ObjectStorageService,
   PresignedDownloadInput,
@@ -17,13 +20,16 @@ import type {
   PutObjectResult,
 } from './types';
 
-export class ObjectStorageError extends Error {
-  readonly code: 'INVALID_KEY' | 'NOT_FOUND' | 'STORAGE_FAILURE';
+export type ObjectStorageErrorCode =
+  | 'INVALID_KEY'
+  | 'NOT_FOUND'
+  | 'STORAGE_UNAVAILABLE'
+  | 'STORAGE_FAILURE';
 
-  constructor(
-    code: 'INVALID_KEY' | 'NOT_FOUND' | 'STORAGE_FAILURE',
-    message: string,
-  ) {
+export class ObjectStorageError extends Error {
+  readonly code: ObjectStorageErrorCode;
+
+  constructor(code: ObjectStorageErrorCode, message: string) {
     super(message);
     this.name = 'ObjectStorageError';
     this.code = code;
@@ -83,8 +89,90 @@ function isNotFoundError(err: unknown): boolean {
   return (
     candidate.name === 'NotFound' ||
     candidate.name === 'NoSuchKey' ||
+    candidate.name === 'NoSuchBucket' ||
     candidate.$metadata?.httpStatusCode === 404
   );
+}
+
+function isBucketAlreadyExistsError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null) return false;
+  const candidate = err as { name?: unknown; $metadata?: { httpStatusCode?: number } };
+  return (
+    candidate.name === 'BucketAlreadyOwnedByYou' ||
+    candidate.name === 'BucketAlreadyExists' ||
+    candidate.$metadata?.httpStatusCode === 409
+  );
+}
+
+function isUnavailableError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null) return false;
+  const candidate = err as {
+    name?: unknown;
+    code?: unknown;
+    message?: unknown;
+    cause?: unknown;
+    $metadata?: { httpStatusCode?: number };
+  };
+  const status = candidate.$metadata?.httpStatusCode;
+  if (status === 502 || status === 503 || status === 504) return true;
+
+  const networkCodes = new Set([
+    'ECONNREFUSED',
+    'ECONNRESET',
+    'ETIMEDOUT',
+    'ENOTFOUND',
+    'EHOSTUNREACH',
+    'EAI_AGAIN',
+    'UND_ERR_CONNECT_TIMEOUT',
+  ]);
+  if (typeof candidate.code === 'string' && networkCodes.has(candidate.code)) return true;
+  if (candidate.name === 'TimeoutError' || candidate.name === 'ServiceUnavailable') return true;
+  if (typeof candidate.message === 'string') {
+    const msg = candidate.message.toUpperCase();
+    if (
+      msg.includes('ECONNREFUSED') ||
+      msg.includes('FETCH FAILED') ||
+      msg.includes('ENOTFOUND') ||
+      msg.includes('ETIMEDOUT')
+    ) {
+      return true;
+    }
+  }
+  if (candidate.cause && candidate.cause !== err) {
+    return isUnavailableError(candidate.cause);
+  }
+  return false;
+}
+
+function isAccessDeniedError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null) return false;
+  const candidate = err as { name?: unknown; $metadata?: { httpStatusCode?: number } };
+  const status = candidate.$metadata?.httpStatusCode;
+  return (
+    status === 401 ||
+    status === 403 ||
+    candidate.name === 'AccessDenied' ||
+    candidate.name === 'Forbidden' ||
+    candidate.name === 'SignatureDoesNotMatch' ||
+    candidate.name === 'InvalidAccessKeyId'
+  );
+}
+
+function toStorageError(err: unknown, fallbackMessage: string): ObjectStorageError {
+  if (err instanceof ObjectStorageError) return err;
+  if (isUnavailableError(err)) {
+    return new ObjectStorageError(
+      'STORAGE_UNAVAILABLE',
+      'Object storage service is currently unavailable. Verify your S3-compatible endpoint (such as RustFS) is running and reachable.',
+    );
+  }
+  if (isAccessDeniedError(err)) {
+    return new ObjectStorageError(
+      'STORAGE_FAILURE',
+      'Object storage rejected credentials or bucket permissions.',
+    );
+  }
+  return new ObjectStorageError('STORAGE_FAILURE', fallbackMessage);
 }
 
 export type S3CommandSender = Pick<S3Client, 'send'>;
@@ -98,6 +186,8 @@ export class S3CompatibleObjectStorage implements ObjectStorageService {
   private readonly client: S3Client;
   private readonly bucket: string;
   private readonly presigner: S3Presigner;
+  private bucketReady = false;
+  private ensureBucketInFlight: Promise<EnsureBucketResult> | null = null;
 
   constructor(
     config: S3StorageConfig,
@@ -127,8 +217,53 @@ export class S3CompatibleObjectStorage implements ObjectStorageService {
     return this.bucket;
   }
 
+  async ensureBucket(): Promise<EnsureBucketResult> {
+    if (this.bucketReady) {
+      return { bucket: this.bucket, created: false };
+    }
+    if (this.ensureBucketInFlight) {
+      return this.ensureBucketInFlight;
+    }
+
+    this.ensureBucketInFlight = (async (): Promise<EnsureBucketResult> => {
+      try {
+        await this.client.send(new HeadBucketCommand({ Bucket: this.bucket }));
+        this.bucketReady = true;
+        return { bucket: this.bucket, created: false };
+      } catch (headErr) {
+        if (!isNotFoundError(headErr)) {
+          throw toStorageError(
+            headErr,
+            'Failed to verify S3-compatible object storage bucket availability.',
+          );
+        }
+
+        try {
+          // Omitting ACL creates a private bucket by default across RustFS, AWS S3, and R2.
+          await this.client.send(new CreateBucketCommand({ Bucket: this.bucket }));
+          this.bucketReady = true;
+          return { bucket: this.bucket, created: true };
+        } catch (createErr) {
+          if (isBucketAlreadyExistsError(createErr)) {
+            this.bucketReady = true;
+            return { bucket: this.bucket, created: false };
+          }
+          throw toStorageError(
+            createErr,
+            'Failed to initialize private S3-compatible object storage bucket.',
+          );
+        }
+      }
+    })().finally(() => {
+      this.ensureBucketInFlight = null;
+    });
+
+    return this.ensureBucketInFlight;
+  }
+
   async putObject(input: PutObjectInput): Promise<PutObjectResult> {
     const key = assertSafeObjectKey(input.key);
+    await this.ensureBucket();
     try {
       const command = new PutObjectCommand({
         Bucket: this.bucket,
@@ -144,11 +279,8 @@ export class S3CompatibleObjectStorage implements ObjectStorageService {
         key,
         etag: result.ETag,
       };
-    } catch {
-      throw new ObjectStorageError(
-        'STORAGE_FAILURE',
-        'Failed to upload PDF binary to S3-compatible object storage.',
-      );
+    } catch (err) {
+      throw toStorageError(err, 'Failed to upload PDF binary to S3-compatible object storage.');
     }
   }
 
@@ -170,16 +302,14 @@ export class S3CompatibleObjectStorage implements ObjectStorageService {
       if (isNotFoundError(err)) {
         throw new ObjectStorageError('NOT_FOUND', 'PDF object was not found in object storage.');
       }
-      throw new ObjectStorageError(
-        'STORAGE_FAILURE',
-        'Failed to retrieve PDF binary from object storage.',
-      );
+      throw toStorageError(err, 'Failed to retrieve PDF binary from object storage.');
     }
   }
 
   async getPresignedUploadUrl(input: PresignedUploadInput): Promise<PresignedUrlResult> {
     const key = assertSafeObjectKey(input.key);
     const expiresInSeconds = Math.min(Math.max(input.expiresInSeconds ?? 300, 60), 900);
+    await this.ensureBucket();
     try {
       const command = new PutObjectCommand({
         Bucket: this.bucket,
@@ -195,11 +325,8 @@ export class S3CompatibleObjectStorage implements ObjectStorageService {
         bucket: this.bucket,
         key,
       };
-    } catch {
-      throw new ObjectStorageError(
-        'STORAGE_FAILURE',
-        'Failed to generate presigned upload URL.',
-      );
+    } catch (err) {
+      throw toStorageError(err, 'Failed to generate presigned upload URL.');
     }
   }
 
@@ -222,11 +349,8 @@ export class S3CompatibleObjectStorage implements ObjectStorageService {
         bucket: this.bucket,
         key,
       };
-    } catch {
-      throw new ObjectStorageError(
-        'STORAGE_FAILURE',
-        'Failed to generate presigned download URL.',
-      );
+    } catch (err) {
+      throw toStorageError(err, 'Failed to generate presigned download URL.');
     }
   }
 
@@ -240,10 +364,7 @@ export class S3CompatibleObjectStorage implements ObjectStorageService {
       await this.client.send(command);
     } catch (err) {
       if (isNotFoundError(err)) return;
-      throw new ObjectStorageError(
-        'STORAGE_FAILURE',
-        'Failed to delete PDF binary from object storage.',
-      );
+      throw toStorageError(err, 'Failed to delete PDF binary from object storage.');
     }
   }
 
@@ -265,10 +386,7 @@ export class S3CompatibleObjectStorage implements ObjectStorageService {
       if (isNotFoundError(err)) {
         return { exists: false };
       }
-      throw new ObjectStorageError(
-        'STORAGE_FAILURE',
-        'Failed to verify PDF object metadata in object storage.',
-      );
+      throw toStorageError(err, 'Failed to verify PDF object metadata in object storage.');
     }
   }
 }

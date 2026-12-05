@@ -176,7 +176,7 @@ export function getS3Config(env: EnvSource = process.env): S3StorageConfig {
     );
   }
 
-  // Default forcePathStyle to true when a custom S3_ENDPOINT (e.g. MinIO) is provided
+  // Default forcePathStyle to true when a custom S3_ENDPOINT (e.g. RustFS) is provided
   const forcePathStyle = parseBooleanFlag(
     readTrimmed(env, 'S3_FORCE_PATH_STYLE'),
     Boolean(endpoint),

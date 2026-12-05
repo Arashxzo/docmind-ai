@@ -38,8 +38,14 @@ export interface HeadObjectResult {
   etag?: string;
 }
 
+export interface EnsureBucketResult {
+  bucket: string;
+  created: boolean;
+}
+
 export interface ObjectStorageService {
   getBucketName(): string;
+  ensureBucket(): Promise<EnsureBucketResult>;
   putObject(input: PutObjectInput): Promise<PutObjectResult>;
   getObjectBuffer(key: string): Promise<Uint8Array>;
   getPresignedUploadUrl(input: PresignedUploadInput): Promise<PresignedUrlResult>;
