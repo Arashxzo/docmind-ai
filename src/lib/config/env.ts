@@ -1,3 +1,5 @@
+import { hkdfSync } from 'node:crypto';
+
 export class EnvironmentConfigurationError extends Error {
   readonly missingVars: string[];
   readonly code = 'ENV_NOT_CONFIGURED';
@@ -29,11 +31,30 @@ export interface S3StorageConfig {
   forcePathStyle: boolean;
 }
 
+export interface GlobalEmbeddingEnvConfig {
+  providerId: string;
+  displayName: string;
+  baseUrl: string;
+  endpointPath: string;
+  apiKey: string;
+  model: string;
+  dimensions: number;
+  timeoutMs: number;
+  batchSize: number;
+  customHeaders?: Record<string, string>;
+  providerOptions?: Record<string, unknown>;
+  normalizationStrategy: 'none' | 'l2';
+  embeddingVersion: string;
+}
+
 export interface BackendReadiness {
   backendConfigured: boolean;
   databaseConfigured: boolean;
   authConfigured: boolean;
   s3Configured: boolean;
+  embeddingConfigured: boolean;
+  personalProvidersAllowed: boolean;
+  credentialEncryptionConfigured: boolean;
   missingEnvVars: string[];
 }
 
@@ -65,6 +86,25 @@ function isValidHttpUrl(value: string): boolean {
 
 function isValidPostgresUrl(value: string): boolean {
   return value.startsWith('postgres://') || value.startsWith('postgresql://');
+}
+
+function parseOptionalJsonRecord<T extends Record<string, unknown>>(
+  raw: string | undefined,
+  varName: string,
+): T | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      throw new Error('Expected JSON object');
+    }
+    return parsed as T;
+  } catch {
+    throw new EnvironmentConfigurationError(
+      `Invalid ${varName} JSON format. Expected a JSON object.`,
+      [varName],
+    );
+  }
 }
 
 export function getDatabaseConfig(env: EnvSource = process.env): DatabaseConfig {
@@ -150,6 +190,134 @@ export function getAuthConfig(env: EnvSource = process.env): AuthConfig {
   };
 }
 
+export function getCredentialEncryptionKey(env: EnvSource = process.env): Buffer {
+  const dedicated =
+    readTrimmed(env, 'CREDENTIAL_ENCRYPTION_KEY') ?? readTrimmed(env, 'ENCRYPTION_KEY');
+
+  if (dedicated) {
+    if (dedicated.length < 32) {
+      throw new EnvironmentConfigurationError(
+        'CREDENTIAL_ENCRYPTION_KEY must be at least 32 characters long for AES-256-GCM encryption.',
+        ['CREDENTIAL_ENCRYPTION_KEY'],
+      );
+    }
+    return Buffer.from(
+      hkdfSync(
+        'sha256',
+        Buffer.from(dedicated, 'utf8'),
+        Buffer.from('docmind-credential-encryption-v1', 'utf8'),
+        Buffer.from('aes-256-gcm', 'utf8'),
+        32,
+      ),
+    );
+  }
+
+  const authSecret = readTrimmed(env, 'BETTER_AUTH_SECRET');
+  if (authSecret && authSecret.length >= 32) {
+    return Buffer.from(
+      hkdfSync(
+        'sha256',
+        Buffer.from(authSecret, 'utf8'),
+        Buffer.from('docmind-embedding-credentials-salt', 'utf8'),
+        Buffer.from('embedding-api-keys-v1', 'utf8'),
+        32,
+      ),
+    );
+  }
+
+  throw new EnvironmentConfigurationError(
+    'Missing CREDENTIAL_ENCRYPTION_KEY (or BETTER_AUTH_SECRET >= 32 chars) required to encrypt stored AI provider credentials.',
+    ['CREDENTIAL_ENCRYPTION_KEY'],
+  );
+}
+
+export function isPersonalProvidersAllowed(env: EnvSource = process.env): boolean {
+  return parseBooleanFlag(readTrimmed(env, 'EMBEDDING_ALLOW_PERSONAL_PROVIDERS'), true);
+}
+
+export function getGlobalEmbeddingEnvConfig(
+  env: EnvSource = process.env,
+): GlobalEmbeddingEnvConfig | null {
+  const providerId = readTrimmed(env, 'EMBEDDING_PROVIDER');
+  const baseUrl = readTrimmed(env, 'EMBEDDING_BASE_URL');
+  const apiKey = readTrimmed(env, 'EMBEDDING_API_KEY');
+  const model = readTrimmed(env, 'EMBEDDING_MODEL');
+  const rawDimensions = readTrimmed(env, 'EMBEDDING_DIMENSIONS');
+
+  const anyPrimarySet = Boolean(providerId || baseUrl || apiKey || model || rawDimensions);
+  if (!anyPrimarySet) {
+    return null;
+  }
+
+  const missing: string[] = [];
+  if (!providerId) missing.push('EMBEDDING_PROVIDER');
+  if (!baseUrl) missing.push('EMBEDDING_BASE_URL');
+  if (!apiKey) missing.push('EMBEDDING_API_KEY');
+  if (!model) missing.push('EMBEDDING_MODEL');
+  if (!rawDimensions) missing.push('EMBEDDING_DIMENSIONS');
+
+  if (missing.length > 0) {
+    throw new EnvironmentConfigurationError(
+      `Global embedding provider configuration is incomplete. Missing: ${missing.join(', ')}.`,
+      missing,
+    );
+  }
+
+  const dimensions = Number.parseInt(rawDimensions!, 10);
+  if (!Number.isFinite(dimensions) || dimensions < 1 || dimensions > 16384) {
+    throw new EnvironmentConfigurationError(
+      'EMBEDDING_DIMENSIONS must be a positive integer between 1 and 16384.',
+      ['EMBEDDING_DIMENSIONS'],
+    );
+  }
+
+  const rawTimeout = readTrimmed(env, 'EMBEDDING_TIMEOUT');
+  const parsedTimeout = rawTimeout ? Number.parseInt(rawTimeout, 10) : 30_000;
+  const timeoutMs = Number.isFinite(parsedTimeout)
+    ? Math.min(Math.max(parsedTimeout, 2_000), 120_000)
+    : 30_000;
+
+  const rawBatch = readTrimmed(env, 'EMBEDDING_BATCH_SIZE');
+  const parsedBatch = rawBatch ? Number.parseInt(rawBatch, 10) : 32;
+  const batchSize = Number.isFinite(parsedBatch)
+    ? Math.min(Math.max(parsedBatch, 1), 256)
+    : 32;
+
+  const rawHeaders = parseOptionalJsonRecord<Record<string, unknown>>(
+    readTrimmed(env, 'EMBEDDING_CUSTOM_HEADERS'),
+    'EMBEDDING_CUSTOM_HEADERS',
+  );
+  const customHeaders = rawHeaders
+    ? Object.fromEntries(
+        Object.entries(rawHeaders).map(([k, v]) => [k, String(v)]),
+      )
+    : undefined;
+
+  const providerOptions = parseOptionalJsonRecord<Record<string, unknown>>(
+    readTrimmed(env, 'EMBEDDING_PROVIDER_OPTIONS'),
+    'EMBEDDING_PROVIDER_OPTIONS',
+  );
+
+  const rawNorm = (readTrimmed(env, 'EMBEDDING_NORMALIZATION') ?? 'none').toLowerCase();
+  const normalizationStrategy = rawNorm === 'l2' ? 'l2' : 'none';
+
+  return {
+    providerId: providerId!.toLowerCase(),
+    displayName: readTrimmed(env, 'EMBEDDING_DISPLAY_NAME') ?? `Global (${providerId})`,
+    baseUrl: baseUrl!.replace(/\/+$/, ''),
+    endpointPath: readTrimmed(env, 'EMBEDDING_ENDPOINT_PATH') ?? '/embeddings',
+    apiKey: apiKey!,
+    model: model!,
+    dimensions,
+    timeoutMs,
+    batchSize,
+    customHeaders,
+    providerOptions,
+    normalizationStrategy,
+    embeddingVersion: readTrimmed(env, 'EMBEDDING_VERSION') ?? 'v1',
+  };
+}
+
 export function getS3Config(env: EnvSource = process.env): S3StorageConfig {
   const endpoint = readTrimmed(env, 'S3_ENDPOINT');
   const region = readTrimmed(env, 'S3_REGION') ?? 'us-east-1';
@@ -197,6 +365,8 @@ export function getBackendReadiness(env: EnvSource = process.env): BackendReadin
   let databaseConfigured = false;
   let authConfigured = false;
   let s3Configured = false;
+  let embeddingConfigured = false;
+  let credentialEncryptionConfigured = false;
 
   try {
     getDatabaseConfig(env);
@@ -225,11 +395,27 @@ export function getBackendReadiness(env: EnvSource = process.env): BackendReadin
     }
   }
 
+  try {
+    embeddingConfigured = getGlobalEmbeddingEnvConfig(env) !== null;
+  } catch {
+    embeddingConfigured = false;
+  }
+
+  try {
+    getCredentialEncryptionKey(env);
+    credentialEncryptionConfigured = true;
+  } catch {
+    credentialEncryptionConfigured = false;
+  }
+
   return {
     backendConfigured: databaseConfigured && authConfigured && s3Configured,
     databaseConfigured,
     authConfigured,
     s3Configured,
+    embeddingConfigured,
+    personalProvidersAllowed: isPersonalProvidersAllowed(env),
+    credentialEncryptionConfigured,
     missingEnvVars: Array.from(missingEnvVars),
   };
 }

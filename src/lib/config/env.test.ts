@@ -118,5 +118,52 @@ test('getBackendReadiness summarizes configuration status accurately', () => {
     S3_SECRET_ACCESS_KEY: 'secret',
   });
   assert.equal(full.backendConfigured, true);
+  assert.equal(full.embeddingConfigured, false);
+  assert.equal(full.personalProvidersAllowed, true);
+  assert.equal(full.credentialEncryptionConfigured, true);
   assert.deepEqual(full.missingEnvVars, []);
 });
+
+test('getGlobalEmbeddingEnvConfig, isPersonalProvidersAllowed, and getCredentialEncryptionKey validate Phase 6 env vars', async () => {
+  const {
+    getCredentialEncryptionKey,
+    getGlobalEmbeddingEnvConfig,
+    isPersonalProvidersAllowed,
+  } = await import('./env');
+
+  assert.equal(getGlobalEmbeddingEnvConfig({}), null);
+  assert.equal(isPersonalProvidersAllowed({}), true);
+  assert.equal(isPersonalProvidersAllowed({ EMBEDDING_ALLOW_PERSONAL_PROVIDERS: 'false' }), false);
+
+  assert.throws(
+    () =>
+      getGlobalEmbeddingEnvConfig({
+        EMBEDDING_PROVIDER: 'openai-compatible',
+        EMBEDDING_BASE_URL: 'https://api.openai.com/v1',
+      }),
+    EnvironmentConfigurationError,
+  );
+
+  const globalCfg = getGlobalEmbeddingEnvConfig({
+    EMBEDDING_PROVIDER: 'openai-compatible',
+    EMBEDDING_BASE_URL: 'https://api.openai.com/v1/',
+    EMBEDDING_API_KEY: 'sk-global-secret',
+    EMBEDDING_MODEL: 'text-embedding-3-small',
+    EMBEDDING_DIMENSIONS: '1536',
+    EMBEDDING_BATCH_SIZE: '24',
+    EMBEDDING_NORMALIZATION: 'l2',
+    EMBEDDING_CUSTOM_HEADERS: '{"X-Org":"docmind"}',
+  });
+  assert.ok(globalCfg);
+  assert.equal(globalCfg.baseUrl, 'https://api.openai.com/v1');
+  assert.equal(globalCfg.dimensions, 1536);
+  assert.equal(globalCfg.batchSize, 24);
+  assert.equal(globalCfg.normalizationStrategy, 'l2');
+  assert.deepEqual(globalCfg.customHeaders, { 'X-Org': 'docmind' });
+
+  const keyBuf = getCredentialEncryptionKey({
+    CREDENTIAL_ENCRYPTION_KEY: 'custom_encryption_secret_with_more_than_32_characters',
+  });
+  assert.equal(keyBuf.length, 32);
+});
+

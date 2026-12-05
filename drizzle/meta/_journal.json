@@ -8,6 +8,13 @@
       "when": 1796469737694,
       "tag": "0000_phase5_initial_backend",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796478457549,
+      "tag": "0001_phase6_embeddings_pgvector",
+      "breakpoints": true
     }
   ]
 }

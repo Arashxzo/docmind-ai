@@ -7,6 +7,7 @@ import { CheckCircle2, LogOut, RotateCcw, Save } from 'lucide-react';
 import { DEFAULT_WORKSPACE_SETTINGS } from '@/data/seed';
 import { useWorkspace } from '@/context/WorkspaceContext';
 import { PageHeader } from '@/components/common/PageHeader';
+import { EmbeddingProviderSection } from '@/components/settings/EmbeddingProviderSection';
 import {
   buttonClasses,
   INPUT_CONTROL_CLASS,
@@ -52,10 +53,8 @@ export function SettingsView() {
   };
 
   return (
-    <form
-      onSubmit={handleSave}
-      className="mx-auto max-w-[880px] px-3 sm:px-6 lg:px-8 py-5 sm:py-7 space-y-6"
-    >
+    <div className="mx-auto max-w-[880px] px-3 sm:px-6 lg:px-8 py-5 sm:py-7 space-y-6">
+      <form onSubmit={handleSave} className="space-y-6">
       <PageHeader
         title="Settings"
         subtitle="Manage workspace profile, AI retrieval defaults, and appearance."
@@ -454,6 +453,9 @@ export function SettingsView() {
           </div>
         </div>
       </section>
-    </form>
+      </form>
+
+      <EmbeddingProviderSection />
+    </div>
   );
 }

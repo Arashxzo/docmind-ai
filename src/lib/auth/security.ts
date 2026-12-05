@@ -1,5 +1,10 @@
 import { NextResponse } from 'next/server';
 import { EnvironmentConfigurationError } from '@/lib/config/env';
+import { EmbeddingProviderError } from '@/lib/embeddings/types';
+import {
+  CredentialEncryptionError,
+  redactSecretsFromText,
+} from '@/lib/security/encryption';
 import { ObjectStorageError } from '@/lib/storage/s3Adapter';
 
 export function assertSameOriginMutation(request: Request): NextResponse | null {
@@ -73,6 +78,42 @@ export function toSafeApiErrorResponse(
     );
   }
 
+  if (err instanceof CredentialEncryptionError) {
+    return NextResponse.json(
+      {
+        error: redactSecretsFromText(err.message),
+        code: 'CREDENTIAL_ENCRYPTION_ERROR',
+      },
+      { status: 503 },
+    );
+  }
+
+  if (err instanceof EmbeddingProviderError) {
+    const statusMap: Record<EmbeddingProviderError['code'], number> = {
+      EMBEDDING_NOT_CONFIGURED: 422,
+      INVALID_CONFIG: 400,
+      MISSING_API_KEY: 400,
+      INVALID_CREDENTIALS: 401,
+      MODEL_UNAVAILABLE: 400,
+      RATE_LIMITED: 429,
+      TIMEOUT: 504,
+      NETWORK_ERROR: 502,
+      INVALID_RESPONSE: 502,
+      DIMENSION_MISMATCH: 422,
+      PROVIDER_ERROR: 502,
+    };
+    return NextResponse.json(
+      {
+        error: redactSecretsFromText(err.message),
+        code: err.code,
+        providerId: err.providerId,
+        retryable: err.retryable,
+        ...(err.retryAfterMs !== undefined ? { retryAfterMs: err.retryAfterMs } : {}),
+      },
+      { status: statusMap[err.code] ?? 502 },
+    );
+  }
+
   if (err instanceof ObjectStorageError) {
     const status =
       err.code === 'STORAGE_UNAVAILABLE'
@@ -88,7 +129,10 @@ export function toSafeApiErrorResponse(
     );
   }
 
-  console.error('[DocMind API Error]', err instanceof Error ? err.message : 'Unknown error');
+  console.error(
+    '[DocMind API Error]',
+    redactSecretsFromText(err instanceof Error ? err.message : 'Unknown error'),
+  );
   return NextResponse.json(
     { error: fallbackMessage, code: 'INTERNAL_ERROR' },
     { status: 500 },

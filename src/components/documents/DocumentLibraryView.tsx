@@ -1,16 +1,19 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
   AlertCircle,
   BookOpen,
+  Database,
   FileText,
   FolderOpen,
+  Loader2,
   MessageSquare,
   RotateCcw,
   Search,
+  Square,
   Trash2,
   Upload,
   X,
@@ -21,6 +24,7 @@ import { formatFileSize, formatShortDate } from '@/lib/format';
 import { StatusLabel } from '@/components/common/StatusLabel';
 import { PageHeader } from '@/components/common/PageHeader';
 import { EmptyState } from '@/components/common/EmptyState';
+import { SemanticSearchPanel } from '@/components/documents/SemanticSearchPanel';
 import {
   buttonClasses,
   INPUT_CONTROL_CLASS,
@@ -33,6 +37,17 @@ import {
   isProcessingStatus,
   type SortDirection,
 } from '@/types';
+
+interface DocEmbeddingStatusItem {
+  documentId: string;
+  totalChunks: number;
+  readyChunks: number;
+  failedChunks: number;
+  coveragePercent: number;
+  jobStatus: 'idle' | 'queued' | 'processing' | 'partial' | 'ready' | 'failed' | 'cancelled';
+  lastError: string | null;
+  staleEmbeddingsCount: number;
+}
 
 const STATUS_TABS: { id: DocumentProcessingStatus | 'processing' | 'all'; label: string }[] = [
   { id: 'all', label: 'All' },
@@ -49,6 +64,7 @@ export function DocumentLibraryView() {
     documents,
     isHydrated,
     backendMode,
+    authStatus,
     storageError,
     dismissStorageError,
     openUploadModal,
@@ -63,6 +79,79 @@ export function DocumentLibraryView() {
   const [statusFilter, setStatusFilter] = useState<DocumentProcessingStatus | 'processing' | 'all'>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [sortOption, setSortOption] = useState<SortOptionValue>('uploaded_desc');
+  const [embeddingByDocId, setEmbeddingByDocId] = useState<Record<string, DocEmbeddingStatusItem>>({});
+  const [activeProviderConfigured, setActiveProviderConfigured] = useState(false);
+  const [busyEmbeddingDocIds, setBusyEmbeddingDocIds] = useState<Record<string, boolean>>({});
+  const [embeddingBannerError, setEmbeddingBannerError] = useState<string | null>(null);
+
+  const readyDocsKey = useMemo(
+    () =>
+      documents
+        .filter((d) => d.status === 'ready')
+        .map((d) => `${d.id}:${d.chunkCount}`)
+        .join(','),
+    [documents],
+  );
+
+  const loadEmbeddingStatuses = useCallback(async () => {
+    if (!backendMode || authStatus !== 'authenticated') {
+      setEmbeddingByDocId({});
+      setActiveProviderConfigured(false);
+      return;
+    }
+    try {
+      const res = await fetch('/api/embeddings/documents', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json().catch(() => null)) as {
+        activeFingerprint?: string | null;
+        documents?: DocEmbeddingStatusItem[];
+      } | null;
+      if (!data) return;
+      setActiveProviderConfigured(Boolean(data.activeFingerprint));
+      const map: Record<string, DocEmbeddingStatusItem> = {};
+      for (const item of data.documents ?? []) {
+        map[item.documentId] = item;
+      }
+      setEmbeddingByDocId(map);
+    } catch {
+      // Ignore transient status fetch failure
+    }
+  }, [backendMode, authStatus]);
+
+  useEffect(() => {
+    void loadEmbeddingStatuses();
+  }, [loadEmbeddingStatuses, readyDocsKey]);
+
+  const handleEmbedDocument = async (docId: string) => {
+    setEmbeddingBannerError(null);
+    setBusyEmbeddingDocIds((prev) => ({ ...prev, [docId]: true }));
+    try {
+      const res = await fetch(`/api/embeddings/documents/${encodeURIComponent(docId)}`, {
+        method: 'POST',
+      });
+      const data = (await res.json().catch(() => null)) as { error?: string } | null;
+      if (!res.ok) {
+        setEmbeddingBannerError(data?.error || 'Failed to embed document chunks.');
+      }
+      await loadEmbeddingStatuses();
+    } catch {
+      setEmbeddingBannerError('Network error while generating document embeddings.');
+    } finally {
+      setBusyEmbeddingDocIds((prev) => ({ ...prev, [docId]: false }));
+    }
+  };
+
+  const handleCancelEmbedding = async (docId: string) => {
+    setBusyEmbeddingDocIds((prev) => ({ ...prev, [docId]: true }));
+    try {
+      await fetch(`/api/embeddings/documents/${encodeURIComponent(docId)}`, {
+        method: 'DELETE',
+      });
+      await loadEmbeddingStatuses();
+    } finally {
+      setBusyEmbeddingDocIds((prev) => ({ ...prev, [docId]: false }));
+    }
+  };
 
   const { sortField, sortDirection }: { sortField: DocumentSortField; sortDirection: SortDirection } =
     useMemo(() => {
@@ -198,6 +287,30 @@ export function DocumentLibraryView() {
             </span>
           </div>
         </div>
+      )}
+
+      {embeddingBannerError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded-[var(--dm-radius-surface)] border border-red-600/25 bg-red-500/10 px-4 py-2.5 text-xs text-red-800 dark:text-red-200"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{embeddingBannerError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setEmbeddingBannerError(null)}
+            aria-label="Dismiss embedding error"
+            className="inline-flex min-h-[28px] min-w-[28px] items-center justify-center rounded hover:bg-red-500/15 cursor-pointer shrink-0"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {backendMode && authStatus === 'authenticated' && (
+        <SemanticSearchPanel documents={documents} />
       )}
 
       {/* Filter & search toolbar */}
@@ -388,6 +501,41 @@ export function DocumentLibraryView() {
                   </div>
                 )}
 
+                {backendMode && authStatus === 'authenticated' && doc.status === 'ready' && (() => {
+                  const emb = embeddingByDocId[doc.id];
+                  if (!emb) return null;
+                  return (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+                      <span className="font-mono-tabular">
+                        Vectors: {emb.readyChunks}/{emb.totalChunks}
+                        {emb.failedChunks > 0 ? ` (${emb.failedChunks} failed)` : ''}
+                        {emb.jobStatus === 'processing' ? ' · Indexing...' : ''}
+                      </span>
+                      {activeProviderConfigured && (
+                        emb.jobStatus === 'processing' ? (
+                          <button
+                            type="button"
+                            disabled={Boolean(busyEmbeddingDocIds[doc.id])}
+                            onClick={() => void handleCancelEmbedding(doc.id)}
+                            className="text-xs font-medium text-red-600 dark:text-red-400 hover:underline cursor-pointer"
+                          >
+                            Cancel Indexing
+                          </button>
+                        ) : emb.readyChunks < emb.totalChunks || emb.failedChunks > 0 ? (
+                          <button
+                            type="button"
+                            disabled={Boolean(busyEmbeddingDocIds[doc.id])}
+                            onClick={() => void handleEmbedDocument(doc.id)}
+                            className="text-xs font-medium text-amber-700 dark:text-amber-400 hover:underline cursor-pointer"
+                          >
+                            {busyEmbeddingDocIds[doc.id] ? 'Indexing...' : 'Index Vectors'}
+                          </button>
+                        ) : null
+                      )}
+                    </div>
+                  );
+                })()}
+
                 <div className="flex items-center gap-2 pt-1">
                   {doc.status === 'failed' ? (
                     <button
@@ -486,6 +634,17 @@ export function DocumentLibraryView() {
                               {doc.processingStageLabel}
                             </span>
                           )}
+                          {backendMode && authStatus === 'authenticated' && doc.status === 'ready' && (() => {
+                            const emb = embeddingByDocId[doc.id];
+                            if (!emb) return null;
+                            return (
+                              <span className="block truncate text-[11px] font-mono-tabular text-zinc-500 dark:text-zinc-400 mt-0.5">
+                                Vectors: {emb.readyChunks}/{emb.totalChunks}
+                                {emb.failedChunks > 0 ? ` · ${emb.failedChunks} failed` : ''}
+                                {emb.jobStatus === 'processing' ? ' · Indexing...' : ''}
+                              </span>
+                            );
+                          })()}
                         </div>
                       </div>
                     </td>
@@ -506,6 +665,43 @@ export function DocumentLibraryView() {
                     </td>
                     <td className="py-2.5 px-3 xl:px-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center justify-end gap-1.5">
+                        {backendMode && authStatus === 'authenticated' && doc.status === 'ready' && activeProviderConfigured && (() => {
+                          const emb = embeddingByDocId[doc.id];
+                          const isBusy = Boolean(busyEmbeddingDocIds[doc.id]);
+                          if (emb?.jobStatus === 'processing') {
+                            return (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleCancelEmbedding(doc.id)}
+                                aria-label={`Cancel vector indexing for ${doc.fileName}`}
+                                className="inline-flex min-h-[36px] xl:min-h-[32px] items-center gap-1 rounded-md border border-red-600/30 px-2 text-xs font-medium text-red-700 dark:text-red-300 hover:bg-red-500/10 transition-colors cursor-pointer"
+                              >
+                                <Square className="h-3 w-3" aria-hidden="true" />
+                                <span>Cancel</span>
+                              </button>
+                            );
+                          }
+                          if (!emb || emb.readyChunks < emb.totalChunks || emb.failedChunks > 0) {
+                            return (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleEmbedDocument(doc.id)}
+                                aria-label={`Index vectors for ${doc.fileName}`}
+                                className="inline-flex min-h-[36px] xl:min-h-[32px] items-center gap-1 rounded-md border border-[var(--dm-border)] px-2 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-[var(--dm-bg-elevated)] transition-colors cursor-pointer"
+                              >
+                                {isBusy ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                                ) : (
+                                  <Database className="h-3 w-3" aria-hidden="true" />
+                                )}
+                                <span>{emb?.failedChunks ? 'Retry Index' : 'Index'}</span>
+                              </button>
+                            );
+                          }
+                          return null;
+                        })()}
                         {doc.status === 'failed' ? (
                           <button
                             type="button"

@@ -1,6 +1,7 @@
 import {
   bigint,
   boolean,
+  customType,
   index,
   integer,
   jsonb,
@@ -9,6 +10,23 @@ import {
   timestamp,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
+
+export const pgVector = customType<{ data: number[]; driverData: string }>({
+  dataType() {
+    return 'vector';
+  },
+  toDriver(value: number[]): string {
+    return `[${value.join(',')}]`;
+  },
+  fromDriver(value: string): number[] {
+    if (Array.isArray(value)) return value.map(Number);
+    const trimmed = String(value).trim();
+    if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) return [];
+    const inner = trimmed.slice(1, -1).trim();
+    if (!inner) return [];
+    return inner.split(',').map((n) => Number(n));
+  },
+});
 import type {
   DocumentHighlight,
   DocumentProcessingStatus,
@@ -279,6 +297,183 @@ export const chatMessages = pgTable(
   ],
 );
 
+// ============================================================================
+// Phase 6 — Provider-Agnostic Cloud Embeddings & pgvector Vector Storage
+// ============================================================================
+
+export const embeddingProviders = pgTable(
+  'embedding_providers',
+  {
+    id: text('id').primaryKey(),
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .unique()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    workspaceId: text('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    providerId: text('provider_id').notNull(),
+    displayName: text('display_name').notNull(),
+    baseUrl: text('base_url').notNull(),
+    endpointPath: text('endpoint_path').notNull().default('/embeddings'),
+    encryptedApiKey: text('encrypted_api_key'),
+    apiKeyHint: text('api_key_hint'),
+    model: text('model').notNull(),
+    dimensions: integer('dimensions').notNull(),
+    timeoutMs: integer('timeout_ms').notNull().default(30000),
+    batchSize: integer('batch_size').notNull().default(32),
+    encryptedCustomHeaders: text('encrypted_custom_headers'),
+    customHeaderNames: jsonb('custom_header_names').$type<string[]>().notNull().default([]),
+    providerOptions: jsonb('provider_options')
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default({}),
+    normalizationStrategy: text('normalization_strategy')
+      .$type<'none' | 'l2'>()
+      .notNull()
+      .default('none'),
+    embeddingVersion: text('embedding_version').notNull().default('v1'),
+    configFingerprint: text('config_fingerprint').notNull(),
+    isEnabled: boolean('is_enabled').notNull().default(true),
+    lastTestedAt: timestamp('last_tested_at', { withTimezone: true }),
+    lastTestStatus: text('last_test_status'),
+    lastTestError: text('last_test_error'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('embedding_providers_workspace_idx').on(table.workspaceId),
+    index('embedding_providers_fingerprint_idx').on(table.configFingerprint),
+  ],
+);
+
+export const embeddingCollections = pgTable(
+  'embedding_collections',
+  {
+    id: text('id').primaryKey(),
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    workspaceId: text('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    providerId: text('provider_id').notNull(),
+    model: text('model').notNull(),
+    dimensions: integer('dimensions').notNull(),
+    configFingerprint: text('config_fingerprint').notNull(),
+    embeddingVersion: text('embedding_version').notNull().default('v1'),
+    normalizationStrategy: text('normalization_strategy')
+      .$type<'none' | 'l2'>()
+      .notNull()
+      .default('none'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('embedding_collections_owner_ws_fp_uniq').on(
+      table.ownerUserId,
+      table.workspaceId,
+      table.configFingerprint,
+    ),
+    index('embedding_collections_owner_idx').on(table.ownerUserId),
+  ],
+);
+
+export const documentChunkEmbeddings = pgTable(
+  'document_chunk_embeddings',
+  {
+    id: text('id').primaryKey(),
+    collectionId: text('collection_id')
+      .notNull()
+      .references(() => embeddingCollections.id, { onDelete: 'cascade' }),
+    documentId: text('document_id')
+      .notNull()
+      .references(() => documents.id, { onDelete: 'cascade' }),
+    chunkId: text('chunk_id')
+      .notNull()
+      .references(() => documentChunks.id, { onDelete: 'cascade' }),
+    workspaceId: text('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    providerId: text('provider_id').notNull(),
+    model: text('model').notNull(),
+    dimensions: integer('dimensions').notNull(),
+    configFingerprint: text('config_fingerprint').notNull(),
+    embeddingVersion: text('embedding_version').notNull().default('v1'),
+    contentHash: text('content_hash').notNull(),
+    embedding: pgVector('embedding'),
+    status: text('status').$type<'ready' | 'failed'>().notNull().default('ready'),
+    errorMessage: text('error_message'),
+    retryCount: integer('retry_count').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('doc_chunk_embeddings_chunk_fp_uniq').on(table.chunkId, table.configFingerprint),
+    index('doc_chunk_embeddings_search_scope_idx').on(
+      table.ownerUserId,
+      table.workspaceId,
+      table.configFingerprint,
+      table.dimensions,
+      table.status,
+    ),
+    index('doc_chunk_embeddings_doc_fp_idx').on(
+      table.documentId,
+      table.configFingerprint,
+      table.status,
+    ),
+  ],
+);
+
+export const documentEmbeddingJobs = pgTable(
+  'document_embedding_jobs',
+  {
+    id: text('id').primaryKey(),
+    documentId: text('document_id')
+      .notNull()
+      .references(() => documents.id, { onDelete: 'cascade' }),
+    workspaceId: text('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    collectionId: text('collection_id')
+      .notNull()
+      .references(() => embeddingCollections.id, { onDelete: 'cascade' }),
+    configFingerprint: text('config_fingerprint').notNull(),
+    providerId: text('provider_id').notNull(),
+    model: text('model').notNull(),
+    dimensions: integer('dimensions').notNull(),
+    status: text('status')
+      .$type<'idle' | 'queued' | 'processing' | 'partial' | 'ready' | 'failed' | 'cancelled'>()
+      .notNull()
+      .default('queued'),
+    totalChunks: integer('total_chunks').notNull().default(0),
+    embeddedChunks: integer('embedded_chunks').notNull().default(0),
+    failedChunks: integer('failed_chunks').notNull().default(0),
+    lastError: text('last_error'),
+    retryCount: integer('retry_count').notNull().default(0),
+    cancelRequested: boolean('cancel_requested').notNull().default(false),
+    startedAt: timestamp('started_at', { withTimezone: true }),
+    completedAt: timestamp('completed_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('doc_embedding_jobs_doc_fp_uniq').on(table.documentId, table.configFingerprint),
+    index('doc_embedding_jobs_owner_ws_fp_idx').on(
+      table.ownerUserId,
+      table.workspaceId,
+      table.configFingerprint,
+    ),
+    index('doc_embedding_jobs_owner_status_idx').on(table.ownerUserId, table.status),
+  ],
+);
+
 export const schema = {
   user,
   session,
@@ -291,4 +486,8 @@ export const schema = {
   documentChunks,
   conversations,
   chatMessages,
+  embeddingProviders,
+  embeddingCollections,
+  documentChunkEmbeddings,
+  documentEmbeddingJobs,
 };

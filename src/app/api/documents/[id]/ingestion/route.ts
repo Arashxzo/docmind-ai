@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { getBackendReadiness } from '@/lib/config/env';
 import { assertSameOriginMutation, toSafeApiErrorResponse } from '@/lib/auth/security';
 import { requireServerSession } from '@/lib/auth/session';
+import { enqueueDocumentEmbedding } from '@/lib/embeddings/pipeline';
 import { saveDocumentIngestionForUser } from '@/lib/repositories/postgresRepository';
 import type { DocumentPageSection, PdfErrorCode } from '@/types';
 
@@ -114,6 +115,14 @@ export async function PUT(
         { error: 'Document not found.', code: 'NOT_FOUND' },
         { status: 404 },
       );
+    }
+
+    if (body.status === 'ready' && chunks.length > 0) {
+      enqueueDocumentEmbedding({
+        userId: session.user.id,
+        workspaceId: updated.workspaceId,
+        documentId: updated.id,
+      });
     }
 
     return NextResponse.json({ document: updated });

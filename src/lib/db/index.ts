@@ -27,12 +27,12 @@ export function isDatabaseConfigured(env: NodeJS.ProcessEnv = process.env): bool
   }
 }
 
-export function getDb(): DocMindDb {
+export function getPgPool(): Pool {
   const { databaseUrl } = getDatabaseConfig();
 
   const existing = globalForDb.__docmindDbSingleton;
   if (existing && existing.connectionString === databaseUrl) {
-    return existing.db;
+    return existing.pool;
   }
 
   const pool = new Pool({
@@ -49,7 +49,12 @@ export function getDb(): DocMindDb {
     connectionString: databaseUrl,
   };
 
-  return db;
+  return pool;
+}
+
+export function getDb(): DocMindDb {
+  getPgPool();
+  return globalForDb.__docmindDbSingleton!.db;
 }
 
 export async function closeDbPool(): Promise<void> {
