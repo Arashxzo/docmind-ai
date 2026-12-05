@@ -1,0 +1,988 @@
+'use client';
+
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {
+  DEFAULT_WORKSPACE_SETTINGS,
+  SEED_CONVERSATIONS,
+  SEED_DOCUMENTS,
+} from '@/data/seed';
+import { authClient } from '@/lib/auth/client';
+import { phase1ChatAdapter } from '@/lib/chatAdapter';
+import type { BackendReadiness } from '@/lib/config/env';
+import { computeWorkspaceMetrics, type WorkspaceMetrics } from '@/lib/metrics';
+import {
+  createInitialUploadDocument,
+  precheckPdfUploadFiles,
+  processPdfDocumentPipeline,
+  processRemotePdfDocumentPipeline,
+  retryRemotePdfDocumentPipeline,
+  retryStoredPdfDocumentPipeline,
+} from '@/lib/pdf/processor';
+import { DEFAULT_MAX_PDF_SIZE_BYTES, sanitizePdfError } from '@/lib/pdf/validation';
+import { indexedDbDocumentRepo } from '@/lib/repositories/indexedDbRepository';
+import {
+  LocalConversationRepository,
+  LocalDocumentRepository,
+  LocalSettingsRepository,
+} from '@/lib/repositories/localStorageRepository';
+import {
+  type ChatMessage,
+  type Conversation,
+  isProcessingStatus,
+  type PdfChunk,
+  type PdfDocument,
+  type WorkspaceSettings,
+} from '@/types';
+
+const INIT_FLAG_KEY = 'docmind_phase1_initialized_v1';
+const LEGACY_DOCS_KEY = 'docmind_phase1_documents_v1';
+
+export interface UploadResult {
+  accepted: number;
+  errors: string[];
+  duplicates: string[];
+}
+
+export interface SessionUserInfo {
+  id: string;
+  name: string;
+  email: string;
+  image?: string | null;
+}
+
+export type AuthStatus = 'loading' | 'authenticated' | 'unauthenticated' | 'local_fallback';
+
+interface WorkspaceContextValue {
+  documents: PdfDocument[];
+  conversations: Conversation[];
+  settings: WorkspaceSettings;
+  metrics: WorkspaceMetrics;
+  isHydrated: boolean;
+  backendMode: boolean;
+  backendReadiness: BackendReadiness | null;
+  authStatus: AuthStatus;
+  currentUser: SessionUserInfo | null;
+  maxUploadSizeBytes: number;
+  storageError: string | null;
+  dismissStorageError: () => void;
+  isUploadModalOpen: boolean;
+  loadingConversationId: string | null;
+  openUploadModal: () => void;
+  closeUploadModal: () => void;
+  refreshWorkspace: () => Promise<void>;
+  signOut: () => Promise<void>;
+  uploadPdfFiles: (files: File[], category: string) => Promise<UploadResult>;
+  retryDocumentProcessing: (id: string) => Promise<void>;
+  deleteDocument: (id: string) => Promise<void>;
+  clearAllDocuments: () => Promise<void>;
+  restoreSeedWorkspace: () => Promise<void>;
+  getDocumentBlob: (id: string) => Promise<Blob | null>;
+  getDocumentChunks: (id: string) => Promise<PdfChunk[]>;
+  createConversation: (documentIds?: string[], title?: string) => Conversation;
+  deleteConversation: (id: string) => void;
+  updateConversationDocuments: (conversationId: string, documentIds: string[]) => void;
+  sendMessage: (
+    conversationId: string,
+    prompt: string,
+    selectedDocumentIds: string[],
+    options?: { simulateError?: boolean },
+  ) => Promise<void>;
+  retryFailedMessage: (conversationId: string, failedMessageId: string) => Promise<void>;
+  updateSettings: (next: WorkspaceSettings) => void;
+}
+
+const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
+
+const legacyDocRepo = new LocalDocumentRepository();
+const convRepo = new LocalConversationRepository();
+const settingsRepo = new LocalSettingsRepository();
+
+export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
+  const [documents, setDocuments] = useState<PdfDocument[]>([]);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [settings, setSettings] = useState<WorkspaceSettings>(DEFAULT_WORKSPACE_SETTINGS);
+  const [isHydrated, setIsHydrated] = useState(false);
+  const [backendMode, setBackendMode] = useState(false);
+  const [backendReadiness, setBackendReadiness] = useState<BackendReadiness | null>(null);
+  const [authStatus, setAuthStatus] = useState<AuthStatus>('loading');
+  const [currentUser, setCurrentUser] = useState<SessionUserInfo | null>(null);
+  const [storageError, setStorageError] = useState<string | null>(null);
+  const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
+  const [loadingConversationId, setLoadingConversationId] = useState<string | null>(null);
+
+  const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const documentsRef = useRef<PdfDocument[]>(documents);
+  const backendModeRef = useRef(backendMode);
+  const pendingConvCreatesRef = useRef<Map<string, Promise<void>>>(new Map());
+
+  useEffect(() => {
+    documentsRef.current = documents;
+  }, [documents]);
+
+  useEffect(() => {
+    backendModeRef.current = backendMode;
+  }, [backendMode]);
+
+  // Apply theme & surface tone to <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (settings.appearance.theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    root.setAttribute('data-surface', settings.appearance.surfaceTone);
+  }, [settings.appearance.theme, settings.appearance.surfaceTone]);
+
+  const hydrateLocalFallback = useCallback(async (activeCheck: () => boolean) => {
+    const initialized =
+      typeof window !== 'undefined' && window.localStorage.getItem(INIT_FLAG_KEY) === '1';
+
+    const [storedConvs, storedSettings] = await Promise.all([
+      convRepo.list(),
+      settingsRepo.get(),
+    ]);
+
+    let resolvedDocs: PdfDocument[] = [];
+
+    if (indexedDbDocumentRepo.isAvailable()) {
+      const idbDocs = await indexedDbDocumentRepo.listDocuments();
+
+      if (idbDocs.length > 0) {
+        const reconciled: PdfDocument[] = [];
+        for (const doc of idbDocs) {
+          if (!doc.isSeedFixture && isProcessingStatus(doc.status)) {
+            const hasBlob = await indexedDbDocumentRepo.hasPdfBlob(doc.id);
+            const message = hasBlob
+              ? 'Processing was interrupted before completion. Click Retry to extract this PDF again.'
+              : 'Processing was interrupted before the PDF file could be saved. Remove and upload this file again.';
+            const failedDoc: PdfDocument = {
+              ...doc,
+              status: 'failed',
+              uploadProgress: 0,
+              processingStageLabel: message,
+              errorCode: 'PROCESSING_INTERRUPTED',
+              errorMessage: message,
+              updatedAt: new Date().toISOString(),
+            };
+            await indexedDbDocumentRepo.saveDocumentMetadata(failedDoc);
+            reconciled.push(failedDoc);
+          } else {
+            reconciled.push(doc);
+          }
+        }
+        resolvedDocs = reconciled;
+      } else if (initialized) {
+        const legacyDocs = await legacyDocRepo.list();
+        if (legacyDocs.length > 0) {
+          const marked = legacyDocs.map((d) => ({
+            ...d,
+            isSeedFixture: d.id.startsWith('doc_') && SEED_DOCUMENTS.some((s) => s.id === d.id),
+          }));
+          await indexedDbDocumentRepo.seedDocuments(marked);
+          resolvedDocs = marked;
+        } else {
+          resolvedDocs = [];
+        }
+        if (typeof window !== 'undefined') {
+          window.localStorage.removeItem(LEGACY_DOCS_KEY);
+        }
+      } else {
+        const seeded = SEED_DOCUMENTS.map((d) => ({ ...d, isSeedFixture: true }));
+        await indexedDbDocumentRepo.seedDocuments(seeded);
+        resolvedDocs = seeded;
+        await convRepo.saveAll('ws_default', SEED_CONVERSATIONS);
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem(INIT_FLAG_KEY, '1');
+        }
+      }
+    } else {
+      resolvedDocs = initialized ? [] : SEED_DOCUMENTS;
+      setStorageError(
+        'IndexedDB is unavailable in this browser. Uploaded PDFs will not persist across reloads.',
+      );
+    }
+
+    if (!activeCheck()) return;
+
+    setDocuments(resolvedDocs);
+    setConversations(initialized ? storedConvs : SEED_CONVERSATIONS);
+    if (storedSettings) {
+      setSettings(storedSettings);
+    }
+    setAuthStatus('local_fallback');
+    setCurrentUser(null);
+  }, []);
+
+  const hydrateBackendWorkspace = useCallback(async (activeCheck: () => boolean) => {
+    const sessionRes = await authClient.getSession();
+    const sessionUser = sessionRes.data?.user;
+
+    if (!activeCheck()) return;
+
+    if (!sessionUser) {
+      setAuthStatus('unauthenticated');
+      setCurrentUser(null);
+      setDocuments([]);
+      setConversations([]);
+      return;
+    }
+
+    setAuthStatus('authenticated');
+    setCurrentUser({
+      id: sessionUser.id,
+      name: sessionUser.name,
+      email: sessionUser.email,
+      image: sessionUser.image,
+    });
+
+    const [docsRes, convsRes, settingsRes] = await Promise.all([
+      fetch('/api/documents', { cache: 'no-store' }),
+      fetch('/api/conversations', { cache: 'no-store' }),
+      fetch('/api/settings', { cache: 'no-store' }),
+    ]);
+
+    if (!activeCheck()) return;
+
+    if (docsRes.status === 401 || convsRes.status === 401 || settingsRes.status === 401) {
+      setAuthStatus('unauthenticated');
+      setCurrentUser(null);
+      setDocuments([]);
+      setConversations([]);
+      return;
+    }
+
+    const docsJson = (await docsRes.json().catch(() => null)) as {
+      documents?: PdfDocument[];
+      error?: string;
+    } | null;
+    const convsJson = (await convsRes.json().catch(() => null)) as {
+      conversations?: Conversation[];
+    } | null;
+    const settingsJson = (await settingsRes.json().catch(() => null)) as {
+      settings?: WorkspaceSettings;
+    } | null;
+
+    if (docsRes.ok && Array.isArray(docsJson?.documents)) {
+      setDocuments(docsJson.documents);
+    } else if (docsJson?.error) {
+      setStorageError(docsJson.error);
+    }
+
+    if (convsRes.ok && Array.isArray(convsJson?.conversations)) {
+      setConversations(convsJson.conversations);
+    }
+
+    if (settingsRes.ok && settingsJson?.settings) {
+      setSettings(settingsJson.settings);
+    } else {
+      setSettings({
+        ...DEFAULT_WORKSPACE_SETTINGS,
+        profile: {
+          ...DEFAULT_WORKSPACE_SETTINGS.profile,
+          id: sessionUser.id,
+          fullName: sessionUser.name,
+          email: sessionUser.email,
+          avatarUrl: sessionUser.image || DEFAULT_WORKSPACE_SETTINGS.profile.avatarUrl,
+        },
+      });
+    }
+  }, []);
+
+  const refreshWorkspace = useCallback(async () => {
+    let active = true;
+    try {
+      const statusRes = await fetch('/api/system/status', { cache: 'no-store' });
+      const readiness = (await statusRes.json().catch(() => null)) as BackendReadiness | null;
+      const isConfigured = Boolean(readiness?.backendConfigured);
+
+      setBackendReadiness(readiness);
+      setBackendMode(isConfigured);
+      backendModeRef.current = isConfigured;
+
+      if (isConfigured) {
+        await hydrateBackendWorkspace(() => active);
+      } else {
+        await hydrateLocalFallback(() => active);
+      }
+    } catch (err) {
+      const sanitized = sanitizePdfError(err);
+      setStorageError(sanitized.message || 'Unable to initialize workspace state.');
+    } finally {
+      setIsHydrated(true);
+    }
+  }, [hydrateBackendWorkspace, hydrateLocalFallback]);
+
+  useEffect(() => {
+    let active = true;
+    async function init() {
+      try {
+        const statusRes = await fetch('/api/system/status', { cache: 'no-store' });
+        const readiness = (await statusRes.json().catch(() => null)) as BackendReadiness | null;
+        if (!active) return;
+
+        const isConfigured = Boolean(readiness?.backendConfigured);
+        setBackendReadiness(readiness);
+        setBackendMode(isConfigured);
+        backendModeRef.current = isConfigured;
+
+        if (isConfigured) {
+          await hydrateBackendWorkspace(() => active);
+        } else {
+          await hydrateLocalFallback(() => active);
+        }
+      } catch (err) {
+        if (!active) return;
+        const sanitized = sanitizePdfError(err);
+        setStorageError(
+          sanitized.message ||
+            'Workspace storage could not be accessed. Using in-memory session state.',
+        );
+      } finally {
+        if (active) setIsHydrated(true);
+      }
+    }
+
+    void init();
+    return () => {
+      active = false;
+    };
+  }, [hydrateBackendWorkspace, hydrateLocalFallback]);
+
+  // Abort active PDF.js workers if provider unmounts
+  useEffect(() => {
+    const controllers = abortControllersRef.current;
+    return () => {
+      for (const controller of controllers.values()) {
+        controller.abort();
+      }
+      controllers.clear();
+    };
+  }, []);
+
+  // Persist local conversations & settings only when running in local fallback mode
+  useEffect(() => {
+    if (!isHydrated || backendMode) return;
+    void convRepo.saveAll('ws_default', conversations);
+  }, [conversations, isHydrated, backendMode]);
+
+  useEffect(() => {
+    if (!isHydrated || backendMode) return;
+    void settingsRepo.save('ws_default', settings);
+  }, [settings, isHydrated, backendMode]);
+
+  const metrics = useMemo(
+    () => computeWorkspaceMetrics(documents, conversations),
+    [documents, conversations],
+  );
+
+  const openUploadModal = useCallback(() => setIsUploadModalOpen(true), []);
+  const closeUploadModal = useCallback(() => setIsUploadModalOpen(false), []);
+  const dismissStorageError = useCallback(() => setStorageError(null), []);
+
+  const signOut = useCallback(async () => {
+    for (const controller of abortControllersRef.current.values()) {
+      controller.abort();
+    }
+    abortControllersRef.current.clear();
+
+    if (backendModeRef.current) {
+      await authClient.signOut().catch(() => undefined);
+    }
+    setAuthStatus(backendModeRef.current ? 'unauthenticated' : 'local_fallback');
+    setCurrentUser(null);
+    setDocuments([]);
+    setConversations([]);
+  }, []);
+
+  const applyDocumentPatch = useCallback((documentId: string, patch: Partial<PdfDocument>) => {
+    setDocuments((prev) =>
+      prev.map((doc) => (doc.id === documentId ? { ...doc, ...patch } : doc)),
+    );
+    if (patch.errorCode === 'QUOTA_EXCEEDED' && patch.errorMessage) {
+      setStorageError(patch.errorMessage);
+    }
+  }, []);
+
+  const uploadPdfFiles = useCallback(
+    async (files: File[], category: string): Promise<UploadResult> => {
+      const precheck = await precheckPdfUploadFiles(
+        files,
+        documentsRef.current,
+        DEFAULT_MAX_PDF_SIZE_BYTES,
+      );
+
+      if (precheck.acceptedFiles.length === 0) {
+        return {
+          accepted: 0,
+          errors: precheck.errors,
+          duplicates: precheck.duplicates,
+        };
+      }
+
+      const stagedEntries = precheck.acceptedFiles.map((item) => {
+        const id = `doc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const initialDoc = createInitialUploadDocument({
+          id,
+          file: item.file,
+          category,
+          contentHash: item.contentHash,
+        });
+        return {
+          ...item,
+          doc: initialDoc,
+        };
+      });
+
+      setDocuments((prev) => [...stagedEntries.map((e) => e.doc), ...prev]);
+
+      const isRemote = backendModeRef.current;
+
+      void (async () => {
+        for (const entry of stagedEntries) {
+          const controller = new AbortController();
+          abortControllersRef.current.set(entry.doc.id, controller);
+          try {
+            if (isRemote) {
+              await processRemotePdfDocumentPipeline({
+                document: entry.doc,
+                file: entry.file,
+                buffer: entry.buffer,
+                signal: controller.signal,
+                onUpdate: applyDocumentPatch,
+              });
+            } else {
+              await processPdfDocumentPipeline({
+                document: entry.doc,
+                blob: entry.file,
+                buffer: entry.buffer,
+                signal: controller.signal,
+                onUpdate: applyDocumentPatch,
+              });
+            }
+          } finally {
+            abortControllersRef.current.delete(entry.doc.id);
+          }
+        }
+      })();
+
+      return {
+        accepted: stagedEntries.length,
+        errors: precheck.errors,
+        duplicates: precheck.duplicates,
+      };
+    },
+    [applyDocumentPatch],
+  );
+
+  const retryDocumentProcessing = useCallback(
+    async (id: string) => {
+      const target = documentsRef.current.find((d) => d.id === id);
+      if (!target) return;
+
+      const existingController = abortControllersRef.current.get(id);
+      if (existingController) {
+        existingController.abort();
+      }
+
+      const controller = new AbortController();
+      abortControllersRef.current.set(id, controller);
+
+      try {
+        if (backendModeRef.current) {
+          await retryRemotePdfDocumentPipeline({
+            document: target,
+            signal: controller.signal,
+            onUpdate: applyDocumentPatch,
+          });
+        } else {
+          await retryStoredPdfDocumentPipeline({
+            document: target,
+            signal: controller.signal,
+            onUpdate: applyDocumentPatch,
+          });
+        }
+      } finally {
+        abortControllersRef.current.delete(id);
+      }
+    },
+    [applyDocumentPatch],
+  );
+
+  const deleteDocument = useCallback(async (id: string) => {
+    const controller = abortControllersRef.current.get(id);
+    if (controller) {
+      controller.abort();
+      abortControllersRef.current.delete(id);
+    }
+
+    setDocuments((prev) => prev.filter((d) => d.id !== id));
+    setConversations((prev) =>
+      prev.map((conv) => ({
+        ...conv,
+        documentIds: conv.documentIds.filter((docId) => docId !== id),
+      })),
+    );
+
+    if (backendModeRef.current) {
+      try {
+        const res = await fetch(`/api/documents/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+        });
+        if (!res.ok && res.status !== 404) {
+          const payload = (await res.json().catch(() => null)) as { error?: string } | null;
+          setStorageError(payload?.error || 'Failed to delete document from server storage.');
+        }
+      } catch {
+        setStorageError('Network error while deleting document from server.');
+      }
+      return;
+    }
+
+    if (indexedDbDocumentRepo.isAvailable()) {
+      try {
+        await indexedDbDocumentRepo.deleteDocumentCascade(id);
+      } catch (err) {
+        setStorageError(sanitizePdfError(err).message);
+      }
+    }
+  }, []);
+
+  const clearAllDocuments = useCallback(async () => {
+    for (const controller of abortControllersRef.current.values()) {
+      controller.abort();
+    }
+    abortControllersRef.current.clear();
+
+    setDocuments([]);
+    setConversations((prev) =>
+      prev.map((conv) => ({
+        ...conv,
+        documentIds: [],
+      })),
+    );
+
+    if (backendModeRef.current) {
+      try {
+        const res = await fetch('/api/documents', { method: 'DELETE' });
+        if (!res.ok) {
+          const payload = (await res.json().catch(() => null)) as { error?: string } | null;
+          setStorageError(payload?.error || 'Failed to clear documents from server storage.');
+        }
+      } catch {
+        setStorageError('Network error while clearing documents from server.');
+      }
+      return;
+    }
+
+    if (indexedDbDocumentRepo.isAvailable()) {
+      try {
+        await indexedDbDocumentRepo.clearAllDocumentsCascade();
+      } catch (err) {
+        setStorageError(sanitizePdfError(err).message);
+      }
+    }
+  }, []);
+
+  const restoreSeedWorkspace = useCallback(async () => {
+    if (backendModeRef.current) return;
+
+    const seeded = SEED_DOCUMENTS.map((d) => ({ ...d, isSeedFixture: true }));
+    setDocuments(seeded);
+    setConversations(SEED_CONVERSATIONS);
+
+    if (indexedDbDocumentRepo.isAvailable()) {
+      try {
+        await indexedDbDocumentRepo.clearAllDocumentsCascade();
+        await indexedDbDocumentRepo.seedDocuments(seeded);
+      } catch (err) {
+        setStorageError(sanitizePdfError(err).message);
+      }
+    }
+  }, []);
+
+  const getDocumentBlob = useCallback(async (id: string): Promise<Blob | null> => {
+    if (backendModeRef.current) {
+      try {
+        const res = await fetch(`/api/documents/${encodeURIComponent(id)}/file`, {
+          cache: 'no-store',
+        });
+        if (!res.ok) return null;
+        return await res.blob();
+      } catch {
+        return null;
+      }
+    }
+
+    if (!indexedDbDocumentRepo.isAvailable()) return null;
+    try {
+      return await indexedDbDocumentRepo.getPdfBlob(id);
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const getDocumentChunks = useCallback(async (id: string): Promise<PdfChunk[]> => {
+    if (backendModeRef.current) {
+      try {
+        const res = await fetch(`/api/documents/${encodeURIComponent(id)}/chunks`, {
+          cache: 'no-store',
+        });
+        if (!res.ok) return [];
+        const data = (await res.json().catch(() => null)) as { chunks?: PdfChunk[] } | null;
+        return Array.isArray(data?.chunks) ? data.chunks : [];
+      } catch {
+        return [];
+      }
+    }
+
+    if (!indexedDbDocumentRepo.isAvailable()) return [];
+    try {
+      return await indexedDbDocumentRepo.getDocumentChunks(id);
+    } catch {
+      return [];
+    }
+  }, []);
+
+  const createConversation = useCallback(
+    (documentIds: string[] = [], title?: string): Conversation => {
+      const now = new Date().toISOString();
+      const newConv: Conversation = {
+        id: `conv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        workspaceId: 'ws_default',
+        title: title?.trim() || 'New Document Analysis',
+        documentIds,
+        messages: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      setConversations((prev) => [newConv, ...prev]);
+
+      if (backendModeRef.current) {
+        const createPromise = fetch('/api/conversations', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: newConv.id,
+            title: newConv.title,
+            documentIds: newConv.documentIds,
+          }),
+        })
+          .then(async (res) => {
+            if (!res.ok) return;
+            const json = (await res.json().catch(() => null)) as {
+              conversation?: Conversation;
+            } | null;
+            if (json?.conversation) {
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === newConv.id ? { ...c, workspaceId: json.conversation!.workspaceId } : c,
+                ),
+              );
+            }
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            pendingConvCreatesRef.current.delete(newConv.id);
+          });
+
+        pendingConvCreatesRef.current.set(newConv.id, createPromise);
+      }
+
+      return newConv;
+    },
+    [],
+  );
+
+  const deleteConversation = useCallback((id: string) => {
+    setConversations((prev) => prev.filter((c) => c.id !== id));
+
+    if (backendModeRef.current) {
+      void (async () => {
+        const pending = pendingConvCreatesRef.current.get(id);
+        if (pending) await pending;
+        await fetch(`/api/conversations/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+        }).catch(() => undefined);
+      })();
+    }
+  }, []);
+
+  const updateConversationDocuments = useCallback(
+    (conversationId: string, documentIds: string[]) => {
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === conversationId
+            ? { ...c, documentIds, updatedAt: new Date().toISOString() }
+            : c,
+        ),
+      );
+
+      if (backendModeRef.current) {
+        void (async () => {
+          const pending = pendingConvCreatesRef.current.get(conversationId);
+          if (pending) await pending;
+          await fetch(`/api/conversations/${encodeURIComponent(conversationId)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ documentIds }),
+          }).catch(() => undefined);
+        })();
+      }
+    },
+    [],
+  );
+
+  const sendMessage = useCallback(
+    async (
+      conversationId: string,
+      prompt: string,
+      selectedDocumentIds: string[],
+      options?: { simulateError?: boolean },
+    ) => {
+      const trimmed = prompt.trim();
+      if (!trimmed) return;
+
+      const now = new Date().toISOString();
+      const userMessage: ChatMessage = {
+        id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        conversationId,
+        role: 'user',
+        content: trimmed,
+        createdAt: now,
+        contextDocumentIds: selectedDocumentIds,
+      };
+
+      let computedNextTitle: string | undefined;
+
+      setConversations((prev) =>
+        prev.map((c) => {
+          if (c.id !== conversationId) return c;
+          const nextTitle =
+            c.messages.length === 0
+              ? trimmed.length > 54
+                ? `${trimmed.slice(0, 51)}...`
+                : trimmed
+              : c.title;
+          computedNextTitle = c.messages.length === 0 ? nextTitle : undefined;
+          return {
+            ...c,
+            title: nextTitle,
+            documentIds: selectedDocumentIds,
+            messages: [...c.messages, userMessage],
+            updatedAt: now,
+          };
+        }),
+      );
+
+      setLoadingConversationId(conversationId);
+      const selectedDocs = documentsRef.current.filter((d) =>
+        selectedDocumentIds.includes(d.id),
+      );
+
+      try {
+        const reply = await phase1ChatAdapter.sendMessage({
+          conversationId,
+          prompt: trimmed,
+          selectedDocuments: selectedDocs,
+          simulateError: options?.simulateError,
+        });
+
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === conversationId
+              ? {
+                  ...c,
+                  messages: [...c.messages, reply],
+                  updatedAt: reply.createdAt,
+                }
+              : c,
+          ),
+        );
+
+        if (backendModeRef.current) {
+          const pending = pendingConvCreatesRef.current.get(conversationId);
+          if (pending) await pending;
+          await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              nextTitle: computedNextTitle,
+              nextDocumentIds: selectedDocumentIds,
+              messages: [userMessage, reply],
+            }),
+          }).catch(() => undefined);
+        }
+      } catch (err) {
+        const errorMessage: ChatMessage = {
+          id: `msg_err_${Date.now()}`,
+          conversationId,
+          role: 'assistant',
+          content:
+            err instanceof Error
+              ? err.message
+              : 'Unable to reach the retrieval service.',
+          createdAt: new Date().toISOString(),
+          isError: true,
+          failedPrompt: trimmed,
+          contextDocumentIds: selectedDocumentIds,
+        };
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === conversationId
+              ? {
+                  ...c,
+                  messages: [...c.messages, errorMessage],
+                  updatedAt: errorMessage.createdAt,
+                }
+              : c,
+          ),
+        );
+
+        if (backendModeRef.current) {
+          const pending = pendingConvCreatesRef.current.get(conversationId);
+          if (pending) await pending;
+          await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              nextTitle: computedNextTitle,
+              nextDocumentIds: selectedDocumentIds,
+              messages: [userMessage, errorMessage],
+            }),
+          }).catch(() => undefined);
+        }
+      } finally {
+        setLoadingConversationId((curr) => (curr === conversationId ? null : curr));
+      }
+    },
+    [],
+  );
+
+  const retryFailedMessage = useCallback(
+    async (conversationId: string, failedMessageId: string) => {
+      const conv = conversations.find((c) => c.id === conversationId);
+      const target = conv?.messages.find((m) => m.id === failedMessageId);
+      if (!conv || !target?.failedPrompt) return;
+
+      const docIds = target.contextDocumentIds ?? conv.documentIds;
+      const promptToRetry = target.failedPrompt;
+
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === conversationId
+            ? {
+                ...c,
+                messages: c.messages.filter((m) => m.id !== failedMessageId),
+              }
+            : c,
+        ),
+      );
+
+      setLoadingConversationId(conversationId);
+      const selectedDocs = documentsRef.current.filter((d) => docIds.includes(d.id));
+
+      try {
+        const reply = await phase1ChatAdapter.sendMessage({
+          conversationId,
+          prompt: promptToRetry,
+          selectedDocuments: selectedDocs,
+          simulateError: false,
+        });
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === conversationId
+              ? {
+                  ...c,
+                  messages: [...c.messages, reply],
+                  updatedAt: reply.createdAt,
+                }
+              : c,
+          ),
+        );
+
+        if (backendModeRef.current) {
+          const pending = pendingConvCreatesRef.current.get(conversationId);
+          if (pending) await pending;
+          await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              messages: [reply],
+            }),
+          }).catch(() => undefined);
+        }
+      } finally {
+        setLoadingConversationId((curr) => (curr === conversationId ? null : curr));
+      }
+    },
+    [conversations],
+  );
+
+  const updateSettings = useCallback((next: WorkspaceSettings) => {
+    setSettings(next);
+
+    if (backendModeRef.current) {
+      setCurrentUser((prev) =>
+        prev ? { ...prev, name: next.profile.fullName || prev.name } : prev,
+      );
+      void fetch('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ settings: next }),
+      }).catch(() => undefined);
+    }
+  }, []);
+
+  const value: WorkspaceContextValue = {
+    documents,
+    conversations,
+    settings,
+    metrics,
+    isHydrated,
+    backendMode,
+    backendReadiness,
+    authStatus,
+    currentUser,
+    maxUploadSizeBytes: DEFAULT_MAX_PDF_SIZE_BYTES,
+    storageError,
+    dismissStorageError,
+    isUploadModalOpen,
+    loadingConversationId,
+    openUploadModal,
+    closeUploadModal,
+    refreshWorkspace,
+    signOut,
+    uploadPdfFiles,
+    retryDocumentProcessing,
+    deleteDocument,
+    clearAllDocuments,
+    restoreSeedWorkspace,
+    getDocumentBlob,
+    getDocumentChunks,
+    createConversation,
+    deleteConversation,
+    updateConversationDocuments,
+    sendMessage,
+    retryFailedMessage,
+    updateSettings,
+  };
+
+  return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;
+}
+
+export function useWorkspace(): WorkspaceContextValue {
+  const ctx = useContext(WorkspaceContext);
+  if (!ctx) {
+    throw new Error('useWorkspace must be used inside WorkspaceProvider');
+  }
+  return ctx;
+}

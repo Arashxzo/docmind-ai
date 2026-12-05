@@ -1,0 +1,87 @@
+import { NextResponse } from 'next/server';
+import { EnvironmentConfigurationError } from '@/lib/config/env';
+
+export function assertSameOriginMutation(request: Request): NextResponse | null {
+  const method = request.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return null;
+  }
+
+  const originHeader = request.headers.get('origin');
+  if (!originHeader) {
+    // Same-origin non-browser requests (e.g. curl/tests without Origin) remain authenticated via session cookies
+    return null;
+  }
+
+  let originHost: string;
+  try {
+    originHost = new URL(originHeader).host.toLowerCase();
+  } catch {
+    return NextResponse.json(
+      { error: 'Invalid request Origin header.', code: 'FORBIDDEN_ORIGIN' },
+      { status: 403 },
+    );
+  }
+
+  const allowedHosts = new Set<string>();
+  const forwardedHost = request.headers.get('x-forwarded-host');
+  const host = request.headers.get('host');
+  if (forwardedHost) allowedHosts.add(forwardedHost.split(',')[0].trim().toLowerCase());
+  if (host) allowedHosts.add(host.trim().toLowerCase());
+
+  for (const envKey of ['APP_URL', 'BETTER_AUTH_URL'] as const) {
+    const val = process.env[envKey];
+    if (val) {
+      try {
+        allowedHosts.add(new URL(val).host.toLowerCase());
+      } catch {
+        // Ignore malformed optional URL
+      }
+    }
+  }
+
+  if (!allowedHosts.has(originHost)) {
+    return NextResponse.json(
+      { error: 'Cross-origin state-changing request rejected.', code: 'FORBIDDEN_ORIGIN' },
+      { status: 403 },
+    );
+  }
+
+  return null;
+}
+
+export function toSafeApiErrorResponse(
+  err: unknown,
+  fallbackMessage = 'An unexpected server error occurred.',
+): NextResponse {
+  if (err instanceof EnvironmentConfigurationError) {
+    return NextResponse.json(
+      {
+        error: err.message,
+        code: 'BACKEND_NOT_CONFIGURED',
+        missingEnvVars: err.missingVars,
+      },
+      { status: 503 },
+    );
+  }
+
+  if (err instanceof UnauthorizedError) {
+    return NextResponse.json(
+      { error: err.message, code: 'UNAUTHORIZED' },
+      { status: 401 },
+    );
+  }
+
+  console.error('[DocMind API Error]', err instanceof Error ? err.message : 'Unknown error');
+  return NextResponse.json(
+    { error: fallbackMessage, code: 'INTERNAL_ERROR' },
+    { status: 500 },
+  );
+}
+
+export class UnauthorizedError extends Error {
+  constructor(message = 'Authentication required. Please sign in to continue.') {
+    super(message);
+    this.name = 'UnauthorizedError';
+  }
+}
