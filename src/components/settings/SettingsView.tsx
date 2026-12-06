@@ -20,10 +20,22 @@ import type { WorkspaceSettings } from '@/types';
 
 export function SettingsView() {
   const router = useRouter();
-  const { settings, updateSettings, backendMode, authStatus, currentUser, signOut } =
-    useWorkspace();
+  const {
+    settings,
+    updateSettings,
+    backendMode,
+    authStatus,
+    profileLoadStatus,
+    profileLoadError,
+    retryProfileSettings,
+    currentUser,
+    signOut,
+  } = useWorkspace();
   const [draft, setDraft] = useState<WorkspaceSettings>(settings);
   const [savedNotice, setSavedNotice] = useState(false);
+  const canSaveSettings =
+    profileLoadStatus === 'loaded' &&
+    (authStatus !== 'loading' || !backendMode);
 
   useEffect(() => {
     setDraft(settings);
@@ -31,6 +43,7 @@ export function SettingsView() {
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canSaveSettings) return;
     updateSettings(draft);
     setSavedNotice(true);
     window.setTimeout(() => setSavedNotice(false), 2600);
@@ -48,8 +61,13 @@ export function SettingsView() {
   };
 
   const handleReset = () => {
-    setDraft(DEFAULT_WORKSPACE_SETTINGS);
-    updateSettings(DEFAULT_WORKSPACE_SETTINGS);
+    if (!canSaveSettings) return;
+    const resetSettings =
+      backendMode && authStatus === 'authenticated'
+        ? { ...DEFAULT_WORKSPACE_SETTINGS, profile: settings.profile }
+        : DEFAULT_WORKSPACE_SETTINGS;
+    setDraft(resetSettings);
+    updateSettings(resetSettings);
     setSavedNotice(true);
     window.setTimeout(() => setSavedNotice(false), 2600);
   };
@@ -65,6 +83,7 @@ export function SettingsView() {
             <button
               type="button"
               onClick={handleReset}
+              disabled={!canSaveSettings}
               className={buttonClasses('secondary', 'sm')}
             >
               <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -72,6 +91,7 @@ export function SettingsView() {
             </button>
             <button
               type="submit"
+              disabled={!canSaveSettings}
               className={buttonClasses('primary', 'sm')}
             >
               <Save className="h-3.5 w-3.5" aria-hidden="true" />
@@ -128,93 +148,130 @@ export function SettingsView() {
         </div>
 
         <div className="p-4 sm:p-5 space-y-5">
-          <div className="flex items-center gap-3.5">
-            <img
-              src={draft.profile.avatarUrl}
-              alt={draft.profile.fullName}
-              referrerPolicy="no-referrer"
-              className="h-12 w-12 rounded-md object-cover border border-[var(--dm-border)]"
-            />
-            <div>
-              <div className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
-                {draft.profile.fullName}
+          {profileLoadStatus === 'loading' ? (
+            <div role="status" aria-label="Loading profile" className="animate-pulse space-y-4">
+              <div className="flex items-center gap-3.5">
+                <div className="h-12 w-12 rounded-md bg-zinc-200 dark:bg-zinc-700" />
+                <div className="space-y-2">
+                  <div className="h-4 w-36 rounded bg-zinc-200 dark:bg-zinc-700" />
+                  <div className="h-3 w-48 rounded bg-zinc-200 dark:bg-zinc-700" />
+                </div>
               </div>
-              <div className="text-xs text-zinc-500 dark:text-zinc-400">
-                {draft.profile.organization}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {['Full Name', 'Work Email', 'Role', 'Organization'].map((label) => (
+                  <div key={label} className="space-y-2">
+                    <div className="h-3 w-20 rounded bg-zinc-200 dark:bg-zinc-700" />
+                    <div className="h-9 rounded-md bg-zinc-100 dark:bg-zinc-800" />
+                  </div>
+                ))}
               </div>
             </div>
-          </div>
+          ) : profileLoadStatus === 'error' ? (
+            <div
+              role="alert"
+              className="flex flex-col items-start gap-3 rounded-md border border-red-600/25 bg-red-500/10 px-4 py-3 text-xs text-red-800 dark:text-red-200 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <span>{profileLoadError || 'Failed to load your profile. Please retry.'}</span>
+              <button
+                type="button"
+                onClick={retryProfileSettings}
+                className={buttonClasses('secondary', 'sm')}
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Retry</span>
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="flex items-center gap-3.5">
+                <img
+                  src={draft.profile.avatarUrl}
+                  alt={draft.profile.fullName}
+                  referrerPolicy="no-referrer"
+                  className="h-12 w-12 rounded-md object-cover border border-[var(--dm-border)]"
+                />
+                <div>
+                  <div className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                    {draft.profile.fullName}
+                  </div>
+                  <div className="text-xs text-zinc-500 dark:text-zinc-400">
+                    {draft.profile.organization}
+                  </div>
+                </div>
+              </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <label className="space-y-1.5 block">
-              <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                Full Name
-              </span>
-              <input
-                type="text"
-                value={draft.profile.fullName}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    profile: { ...draft.profile, fullName: e.target.value },
-                  })
-                }
-                className={INPUT_CONTROL_CLASS}
-              />
-            </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <label className="space-y-1.5 block">
+                  <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                    Full Name
+                  </span>
+                  <input
+                    type="text"
+                    value={draft.profile.fullName}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        profile: { ...draft.profile, fullName: e.target.value },
+                      })
+                    }
+                    className={INPUT_CONTROL_CLASS}
+                  />
+                </label>
 
-            <label className="space-y-1.5 block">
-              <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                Work Email
-              </span>
-              <input
-                type="email"
-                readOnly={backendMode && authStatus === 'authenticated'}
-                value={draft.profile.email}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    profile: { ...draft.profile, email: e.target.value },
-                  })
-                }
-                className={`${INPUT_CONTROL_CLASS} ${backendMode && authStatus === 'authenticated' ? 'opacity-70 cursor-not-allowed' : ''}`}
-              />
-            </label>
+                <label className="space-y-1.5 block">
+                  <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                    Work Email
+                  </span>
+                  <input
+                    type="email"
+                    readOnly={backendMode && authStatus === 'authenticated'}
+                    value={draft.profile.email}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        profile: { ...draft.profile, email: e.target.value },
+                      })
+                    }
+                    className={`${INPUT_CONTROL_CLASS} ${backendMode && authStatus === 'authenticated' ? 'opacity-70 cursor-not-allowed' : ''}`}
+                  />
+                </label>
 
-            <label className="space-y-1.5 block">
-              <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                Role
-              </span>
-              <input
-                type="text"
-                value={draft.profile.role}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    profile: { ...draft.profile, role: e.target.value },
-                  })
-                }
-                className={INPUT_CONTROL_CLASS}
-              />
-            </label>
+                <label className="space-y-1.5 block">
+                  <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                    Role
+                  </span>
+                  <input
+                    type="text"
+                    value={draft.profile.role}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        profile: { ...draft.profile, role: e.target.value },
+                      })
+                    }
+                    className={INPUT_CONTROL_CLASS}
+                  />
+                </label>
 
-            <label className="space-y-1.5 block">
-              <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                Organization
-              </span>
-              <input
-                type="text"
-                value={draft.profile.organization}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    profile: { ...draft.profile, organization: e.target.value },
-                  })
-                }
-                className={INPUT_CONTROL_CLASS}
-              />
-            </label>
-          </div>
+                <label className="space-y-1.5 block">
+                  <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                    Organization
+                  </span>
+                  <input
+                    type="text"
+                    value={draft.profile.organization}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        profile: { ...draft.profile, organization: e.target.value },
+                      })
+                    }
+                    className={INPUT_CONTROL_CLASS}
+                  />
+                </label>
+              </div>
+            </>
+          )}
         </div>
       </section>
 
@@ -236,6 +293,7 @@ export function SettingsView() {
                 Model Profile
               </span>
               <select
+                disabled={!canSaveSettings}
                 value={draft.ai.preferredModel}
                 onChange={(e) =>
                   setDraft({
@@ -259,6 +317,7 @@ export function SettingsView() {
                 Citation Policy
               </span>
               <select
+                disabled={!canSaveSettings}
                 value={draft.ai.citationStrictness}
                 onChange={(e) =>
                   setDraft({
@@ -281,6 +340,7 @@ export function SettingsView() {
                 Context Chunk Budget
               </span>
               <select
+                disabled={!canSaveSettings}
                 value={draft.ai.maxContextChunks}
                 onChange={(e) =>
                   setDraft({
@@ -313,6 +373,7 @@ export function SettingsView() {
               </div>
               <input
                 type="checkbox"
+                disabled={!canSaveSettings}
                 checked={draft.ai.includePagePreviews}
                 onChange={(e) =>
                   setDraft({
@@ -335,6 +396,7 @@ export function SettingsView() {
               </div>
               <input
                 type="checkbox"
+                disabled={!canSaveSettings}
                 checked={draft.ai.streamResponses}
                 onChange={(e) =>
                   setDraft({
@@ -377,6 +439,7 @@ export function SettingsView() {
                   <button
                     key={mode.id}
                     type="button"
+                    disabled={!canSaveSettings}
                     aria-pressed={active}
                     onClick={() => handleInstantAppearanceChange({ theme: mode.id })}
                     className={`min-h-[44px] sm:min-h-[36px] rounded-md border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
@@ -408,6 +471,7 @@ export function SettingsView() {
                   <button
                     key={tone.id}
                     type="button"
+                    disabled={!canSaveSettings}
                     aria-pressed={active}
                     onClick={() => handleInstantAppearanceChange({ surfaceTone: tone.id })}
                     className={`min-h-[44px] sm:min-h-[36px] rounded-md border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
@@ -439,6 +503,7 @@ export function SettingsView() {
                   <button
                     key={density.id}
                     type="button"
+                    disabled={!canSaveSettings}
                     aria-pressed={active}
                     onClick={() => handleInstantAppearanceChange({ density: density.id })}
                     className={`min-h-[44px] sm:min-h-[36px] rounded-md border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${

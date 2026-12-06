@@ -31,6 +31,7 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
     settings,
     backendMode,
     authStatus,
+    profileLoadStatus,
     currentUser,
     signOut,
     createConversation,
@@ -79,6 +80,7 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
 
   const displayName = currentUser?.name || settings.profile.fullName;
   const displaySub = currentUser?.email || settings.profile.role;
+  const isProfileLoading = profileLoadStatus === 'loading';
 
   const initials = displayName
     .split(' ')
@@ -220,30 +222,50 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
         <Link
           href="/settings"
           onClick={onCloseMobile}
+          aria-busy={isProfileLoading}
           className="flex-1 min-w-0 flex items-center gap-2.5 rounded-md p-2 min-h-[44px] hover:bg-black/[0.04] dark:hover:bg-white/[0.04] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-500"
         >
-          <div className="relative h-8 w-8 rounded-md overflow-hidden bg-zinc-200 dark:bg-zinc-800 border border-[var(--dm-border)] shrink-0 flex items-center justify-center text-xs font-semibold text-zinc-700 dark:text-zinc-200">
-            {settings.profile.avatarUrl ? (
-              <img
-                src={settings.profile.avatarUrl}
-                alt={displayName}
-                referrerPolicy="no-referrer"
-                className="h-full w-full object-cover"
-              />
-            ) : (
-              <span>{initials}</span>
-            )}
-          </div>
-          <div className="min-w-0 flex-1">
-            <div className="truncate text-xs font-medium text-zinc-900 dark:text-zinc-100">
-              {displayName}
+          {isProfileLoading ? (
+            <div
+              role="status"
+              aria-label="Loading profile"
+              className="flex min-w-0 flex-1 items-center gap-2.5 animate-pulse"
+            >
+              <div className="h-8 w-8 shrink-0 rounded-md bg-zinc-200 dark:bg-zinc-700" />
+              <div className="min-w-0 flex-1 space-y-1.5">
+                <div className="h-3 w-24 rounded bg-zinc-200 dark:bg-zinc-700" />
+                <div className="h-2.5 w-16 rounded bg-zinc-100 dark:bg-zinc-800" />
+              </div>
             </div>
-            <div className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
-              {displaySub}
-            </div>
-          </div>
+          ) : (
+            <>
+              <div className="relative h-8 w-8 rounded-md overflow-hidden bg-zinc-200 dark:bg-zinc-800 border border-[var(--dm-border)] shrink-0 flex items-center justify-center text-xs font-semibold text-zinc-700 dark:text-zinc-200">
+                {settings.profile.avatarUrl ? (
+                  <img
+                    src={settings.profile.avatarUrl}
+                    alt={displayName}
+                    width={30}
+                    height={30}
+                    referrerPolicy="no-referrer"
+                    style={{ width: 30, height: 30 }}
+                    className="block shrink-0 object-cover"
+                  />
+                ) : (
+                  <span>{initials}</span>
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                  {displayName}
+                </div>
+                <div className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
+                  {displaySub}
+                </div>
+              </div>
+            </>
+          )}
         </Link>
-        {backendMode && authStatus === 'authenticated' && (
+        {backendMode && authStatus === 'authenticated' ? (
           <button
             type="button"
             onClick={async () => {
@@ -257,6 +279,11 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
           >
             <LogOut className="h-4 w-4" aria-hidden="true" />
           </button>
+        ) : (
+          <div
+            aria-hidden="true"
+            className="h-11 w-11 shrink-0 lg:h-9 lg:w-9"
+          />
         )}
       </div>
     </div>

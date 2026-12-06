@@ -29,6 +29,7 @@ export function DashboardView() {
     metrics,
     isHydrated,
     backendMode,
+    profileLoadStatus,
     openUploadModal,
     createConversation,
     restoreSeedWorkspace,
@@ -40,6 +41,22 @@ export function DashboardView() {
   const recentConversations = [...conversations]
     .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
     .slice(0, 4);
+  const firstName = settings.profile.fullName.trim().split(/\s+/)[0];
+  const dashboardTitle =
+    profileLoadStatus === 'loading' ? (
+      <span
+        role="status"
+        aria-label="Loading profile"
+        className="inline-flex items-center gap-2"
+      >
+        <span>Welcome back,</span>
+        <span className="h-6 w-24 animate-pulse rounded bg-zinc-200 dark:bg-zinc-700" />
+      </span>
+    ) : profileLoadStatus === 'error' || !firstName ? (
+      'Welcome back'
+    ) : (
+      `Welcome back, ${firstName}`
+    );
 
   const handleStartScopedChat = (docId: string, title: string) => {
     const conv = createConversation([docId], `Review: ${title}`);
@@ -78,7 +95,7 @@ export function DashboardView() {
     <div className="mx-auto max-w-[1160px] px-3 sm:px-6 lg:px-8 py-5 sm:py-7 space-y-6">
       {/* Compact Workspace Header */}
       <PageHeader
-        title={`Welcome back, ${settings.profile.fullName.split(' ')[0]}`}
+        title={dashboardTitle}
         subtitle="Manage your PDF library, inspect source passages, and prepare document-scoped research threads."
         actions={
           <div className="grid grid-cols-2 sm:flex sm:items-center gap-2.5 w-full sm:w-auto">

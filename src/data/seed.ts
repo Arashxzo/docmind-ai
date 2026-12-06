@@ -2,11 +2,11 @@ import type { Conversation, PdfDocument, WorkspaceSettings } from '../types';
 
 export const DEFAULT_WORKSPACE_SETTINGS: WorkspaceSettings = {
   profile: {
-    id: 'usr_phase1_lead',
-    fullName: 'Elena Vance',
-    email: 'elena.vance@northstarlabs.io',
-    role: 'Principal Product Counsel',
-    organization: 'Northstar Research Group',
+    id: 'local_workspace_user',
+    fullName: 'Workspace User',
+    email: '',
+    role: 'Workspace Owner',
+    organization: 'Personal Workspace',
     avatarUrl: '/images/avatar_workspace_user.jpg',
   },
   ai: {

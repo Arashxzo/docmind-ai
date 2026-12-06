@@ -46,6 +46,20 @@ import {
 const INIT_FLAG_KEY = 'docmind_phase1_initialized_v1';
 const LEGACY_DOCS_KEY = 'docmind_phase1_documents_v1';
 
+function removeLegacySampleProfile(settings: WorkspaceSettings): WorkspaceSettings {
+  const { profile } = settings;
+  const isLegacySample =
+    profile.id === 'usr_phase1_lead' &&
+    profile.fullName === 'Elena Vance' &&
+    profile.email === 'elena.vance@northstarlabs.io' &&
+    profile.role === 'Principal Product Counsel' &&
+    profile.organization === 'Northstar Research Group';
+
+  return isLegacySample
+    ? { ...settings, profile: DEFAULT_WORKSPACE_SETTINGS.profile }
+    : settings;
+}
+
 export interface UploadResult {
   accepted: number;
   errors: string[];
@@ -60,6 +74,7 @@ export interface SessionUserInfo {
 }
 
 export type AuthStatus = 'loading' | 'authenticated' | 'unauthenticated' | 'local_fallback';
+export type ProfileLoadStatus = 'loading' | 'loaded' | 'error';
 
 export type SystemReadinessPayload = BackendReadiness & { limits?: OcrLimitsConfig };
 
@@ -72,6 +87,8 @@ interface WorkspaceContextValue {
   backendMode: boolean;
   backendReadiness: SystemReadinessPayload | null;
   authStatus: AuthStatus;
+  profileLoadStatus: ProfileLoadStatus;
+  profileLoadError: string | null;
   currentUser: SessionUserInfo | null;
   maxUploadSizeBytes: number;
   maxOcrPages: number;
@@ -82,6 +99,7 @@ interface WorkspaceContextValue {
   openUploadModal: () => void;
   closeUploadModal: () => void;
   refreshWorkspace: () => Promise<void>;
+  retryProfileSettings: () => void;
   signOut: () => Promise<void>;
   uploadPdfFiles: (files: File[], category: string) => Promise<UploadResult>;
   retryDocumentProcessing: (id: string) => Promise<void>;
@@ -119,6 +137,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [backendMode, setBackendMode] = useState(false);
   const [backendReadiness, setBackendReadiness] = useState<SystemReadinessPayload | null>(null);
   const [authStatus, setAuthStatus] = useState<AuthStatus>('loading');
+  const [profileLoadStatus, setProfileLoadStatus] = useState<ProfileLoadStatus>('loading');
+  const [profileLoadError, setProfileLoadError] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<SessionUserInfo | null>(null);
   const [storageError, setStorageError] = useState<string | null>(null);
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
@@ -130,6 +150,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const conversationsRef = useRef<Conversation[]>(conversations);
   const settingsRef = useRef<WorkspaceSettings>(settings);
   const backendModeRef = useRef(backendMode);
+  const profileLoadStatusRef = useRef(profileLoadStatus);
+  const profileRequestIdRef = useRef(0);
   const pendingConvCreatesRef = useRef<Map<string, Promise<void>>>(new Map());
 
   useEffect(() => {
@@ -147,6 +169,10 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     backendModeRef.current = backendMode;
   }, [backendMode]);
+
+  useEffect(() => {
+    profileLoadStatusRef.current = profileLoadStatus;
+  }, [profileLoadStatus]);
 
   // Apply theme & surface tone to <html>
   useEffect(() => {
@@ -233,11 +259,65 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     setDocuments(resolvedDocs);
     setConversations(initialized ? storedConvs : SEED_CONVERSATIONS);
     if (storedSettings) {
-      setSettings(storedSettings);
+      setSettings(removeLegacySampleProfile(storedSettings));
     }
     setAuthStatus('local_fallback');
+    profileLoadStatusRef.current = 'loaded';
+    setProfileLoadStatus('loaded');
+    setProfileLoadError(null);
     setCurrentUser(null);
   }, []);
+
+  const loadProfileSettings = useCallback(
+    async (userId: string, activeCheck: () => boolean = () => true) => {
+      const requestId = ++profileRequestIdRef.current;
+      profileLoadStatusRef.current = 'loading';
+      setProfileLoadStatus('loading');
+      setProfileLoadError(null);
+
+      try {
+        const response = await fetch('/api/settings', { cache: 'no-store' });
+        const payload = (await response.json().catch(() => null)) as {
+          settings?: WorkspaceSettings;
+          error?: string;
+        } | null;
+
+        if (!activeCheck() || requestId !== profileRequestIdRef.current) return;
+
+        if (response.status === 401) {
+          setAuthStatus('unauthenticated');
+          setCurrentUser(null);
+          setDocuments([]);
+          setConversations([]);
+          throw new Error('Your session expired. Please sign in again.');
+        }
+        if (!response.ok || !payload?.settings) {
+          throw new Error(payload?.error || 'Failed to load your profile. Please retry.');
+        }
+
+        const sessionRes = await authClient.getSession();
+        if (!activeCheck() || requestId !== profileRequestIdRef.current) return;
+        if (sessionRes.data?.user?.id !== userId) {
+          setAuthStatus('unauthenticated');
+          setCurrentUser(null);
+          setSettings(DEFAULT_WORKSPACE_SETTINGS);
+          throw new Error('Your session changed. Please sign in again.');
+        }
+
+        setSettings(payload.settings);
+        profileLoadStatusRef.current = 'loaded';
+        setProfileLoadStatus('loaded');
+      } catch (err) {
+        if (!activeCheck() || requestId !== profileRequestIdRef.current) return;
+        setProfileLoadError(
+          err instanceof Error ? err.message : 'Failed to load your profile. Please retry.',
+        );
+        profileLoadStatusRef.current = 'error';
+        setProfileLoadStatus('error');
+      }
+    },
+    [],
+  );
 
   const hydrateBackendWorkspace = useCallback(async (activeCheck: () => boolean) => {
     const sessionRes = await authClient.getSession();
@@ -246,10 +326,15 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     if (!activeCheck()) return;
 
     if (!sessionUser) {
+      profileRequestIdRef.current += 1;
       setAuthStatus('unauthenticated');
+      profileLoadStatusRef.current = 'loaded';
+      setProfileLoadStatus('loaded');
+      setProfileLoadError(null);
       setCurrentUser(null);
       setDocuments([]);
       setConversations([]);
+      setSettings(DEFAULT_WORKSPACE_SETTINGS);
       return;
     }
 
@@ -260,20 +345,40 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       email: sessionUser.email,
       image: sessionUser.image,
     });
+    setSettings((prev) => ({
+      ...prev,
+      profile: {
+        id: sessionUser.id,
+        fullName: sessionUser.name,
+        email: sessionUser.email,
+        role: '',
+        organization: '',
+        avatarUrl: sessionUser.image || '',
+      },
+    }));
+    profileLoadStatusRef.current = 'loading';
+    setProfileLoadStatus('loading');
+    setProfileLoadError(null);
 
-    const [docsRes, convsRes, settingsRes] = await Promise.all([
+    const profileSettingsPromise = loadProfileSettings(sessionUser.id, activeCheck);
+    const [docsRes, convsRes] = await Promise.all([
       fetch('/api/documents', { cache: 'no-store' }),
       fetch('/api/conversations', { cache: 'no-store' }),
-      fetch('/api/settings', { cache: 'no-store' }),
     ]);
+    await profileSettingsPromise;
 
     if (!activeCheck()) return;
 
-    if (docsRes.status === 401 || convsRes.status === 401 || settingsRes.status === 401) {
+    if (docsRes.status === 401 || convsRes.status === 401) {
+      profileRequestIdRef.current += 1;
       setAuthStatus('unauthenticated');
+      profileLoadStatusRef.current = 'loaded';
+      setProfileLoadStatus('loaded');
+      setProfileLoadError(null);
       setCurrentUser(null);
       setDocuments([]);
       setConversations([]);
+      setSettings(DEFAULT_WORKSPACE_SETTINGS);
       return;
     }
 
@@ -283,9 +388,6 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     } | null;
     const convsJson = (await convsRes.json().catch(() => null)) as {
       conversations?: Conversation[];
-    } | null;
-    const settingsJson = (await settingsRes.json().catch(() => null)) as {
-      settings?: WorkspaceSettings;
     } | null;
 
     if (docsRes.ok && Array.isArray(docsJson?.documents)) {
@@ -297,25 +399,14 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     if (convsRes.ok && Array.isArray(convsJson?.conversations)) {
       setConversations(convsJson.conversations);
     }
-
-    if (settingsRes.ok && settingsJson?.settings) {
-      setSettings(settingsJson.settings);
-    } else {
-      setSettings({
-        ...DEFAULT_WORKSPACE_SETTINGS,
-        profile: {
-          ...DEFAULT_WORKSPACE_SETTINGS.profile,
-          id: sessionUser.id,
-          fullName: sessionUser.name,
-          email: sessionUser.email,
-          avatarUrl: sessionUser.image || DEFAULT_WORKSPACE_SETTINGS.profile.avatarUrl,
-        },
-      });
-    }
-  }, []);
+  }, [loadProfileSettings]);
 
   const refreshWorkspace = useCallback(async () => {
     let active = true;
+    profileRequestIdRef.current += 1;
+    profileLoadStatusRef.current = 'loading';
+    setProfileLoadStatus('loading');
+    setProfileLoadError(null);
     try {
       const statusRes = await fetch('/api/system/status', { cache: 'no-store' });
       const readiness = (await statusRes.json().catch(() => null)) as SystemReadinessPayload | null;
@@ -333,6 +424,9 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     } catch (err) {
       const sanitized = sanitizePdfError(err);
       setStorageError(sanitized.message || 'Unable to initialize workspace state.');
+      setProfileLoadError(sanitized.message || 'Unable to load your profile. Please retry.');
+      profileLoadStatusRef.current = 'error';
+      setProfileLoadStatus('error');
     } finally {
       setIsHydrated(true);
     }
@@ -363,6 +457,9 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           sanitized.message ||
             'Workspace storage could not be accessed. Using in-memory session state.',
         );
+        setProfileLoadError(sanitized.message || 'Unable to load your profile. Please retry.');
+        profileLoadStatusRef.current = 'error';
+        setProfileLoadStatus('error');
       } finally {
         if (active) setIsHydrated(true);
       }
@@ -409,8 +506,19 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const openUploadModal = useCallback(() => setIsUploadModalOpen(true), []);
   const closeUploadModal = useCallback(() => setIsUploadModalOpen(false), []);
   const dismissStorageError = useCallback(() => setStorageError(null), []);
+  const retryProfileSettings = useCallback(() => {
+    if (currentUser) {
+      void loadProfileSettings(currentUser.id);
+    } else {
+      void refreshWorkspace();
+    }
+  }, [currentUser, loadProfileSettings, refreshWorkspace]);
 
   const signOut = useCallback(async () => {
+    profileRequestIdRef.current += 1;
+    profileLoadStatusRef.current = 'loading';
+    setProfileLoadStatus('loading');
+    setProfileLoadError(null);
     for (const controller of abortControllersRef.current.values()) {
       controller.abort();
     }
@@ -423,6 +531,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     setCurrentUser(null);
     setDocuments([]);
     setConversations([]);
+    setSettings(DEFAULT_WORKSPACE_SETTINGS);
   }, []);
 
   const applyDocumentPatch = useCallback((documentId: string, patch: Partial<PdfDocument>) => {
@@ -1197,6 +1306,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   );
 
   const updateSettings = useCallback((next: WorkspaceSettings) => {
+    if (backendModeRef.current && profileLoadStatusRef.current !== 'loaded') return;
+
     setSettings(next);
 
     if (backendModeRef.current) {
@@ -1220,6 +1331,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     backendMode,
     backendReadiness,
     authStatus,
+    profileLoadStatus,
+    profileLoadError,
     currentUser,
     maxUploadSizeBytes,
     maxOcrPages,
@@ -1230,6 +1343,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     openUploadModal,
     closeUploadModal,
     refreshWorkspace,
+    retryProfileSettings,
     signOut,
     uploadPdfFiles,
     retryDocumentProcessing,
