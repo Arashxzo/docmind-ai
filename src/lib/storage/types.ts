@@ -21,6 +21,8 @@ export interface PresignedUploadInput {
 export interface PresignedDownloadInput {
   key: string;
   fileName?: string;
+  contentType?: string;
+  disposition?: 'inline' | 'attachment';
   expiresInSeconds?: number;
 }
 
@@ -47,7 +49,7 @@ export interface ObjectStorageService {
   getBucketName(): string;
   ensureBucket(): Promise<EnsureBucketResult>;
   putObject(input: PutObjectInput): Promise<PutObjectResult>;
-  getObjectBuffer(key: string): Promise<Uint8Array>;
+  getObjectBuffer(key: string, options?: { maxBytes?: number }): Promise<Uint8Array>;
   getPresignedUploadUrl(input: PresignedUploadInput): Promise<PresignedUrlResult>;
   getPresignedDownloadUrl(input: PresignedDownloadInput): Promise<PresignedUrlResult>;
   deleteObject(key: string): Promise<void>;

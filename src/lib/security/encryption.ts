@@ -3,6 +3,7 @@ import { type EnvSource, getCredentialEncryptionKey } from '@/lib/config/env';
 
 const ENVELOPE_VERSION = 'v1';
 const IV_BYTES = 12;
+const AUTH_TAG_BYTES = 16;
 
 export class CredentialEncryptionError extends Error {
   constructor(message: string) {
@@ -26,6 +27,9 @@ export function encryptSecret(plaintext: string, env: EnvSource = process.env): 
 }
 
 export function decryptSecret(envelope: string, env: EnvSource = process.env): string {
+  if (typeof envelope !== 'string') {
+    throw new CredentialEncryptionError('Invalid encrypted credential envelope format.');
+  }
   const parts = envelope.split(':');
   if (parts.length !== 4 || parts[0] !== ENVELOPE_VERSION) {
     throw new CredentialEncryptionError('Invalid encrypted credential envelope format.');
@@ -39,11 +43,18 @@ export function decryptSecret(envelope: string, env: EnvSource = process.env): s
     const authTag = Buffer.from(tagB64, 'base64url');
     const ciphertext = Buffer.from(payloadB64, 'base64url');
 
-    const decipher = createDecipheriv('aes-256-gcm', key, iv);
+    if (iv.length !== IV_BYTES || authTag.length !== AUTH_TAG_BYTES) {
+      throw new CredentialEncryptionError('Invalid AES-256-GCM parameter lengths.');
+    }
+
+    const decipher = createDecipheriv('aes-256-gcm', key, iv, {
+      authTagLength: AUTH_TAG_BYTES,
+    });
     decipher.setAuthTag(authTag);
     const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
     return decrypted.toString('utf8');
-  } catch {
+  } catch (err) {
+    if (err instanceof CredentialEncryptionError) throw err;
     throw new CredentialEncryptionError(
       'Unable to decrypt stored AI provider credentials. Check CREDENTIAL_ENCRYPTION_KEY or BETTER_AUTH_SECRET.',
     );
@@ -59,8 +70,9 @@ export function maskSecretPreview(secret: string): string {
 
 export function redactSecretsFromText(text: string, knownSecrets: string[] = []): string {
   let sanitized = text
-    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[REDACTED]')
-    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{12,})\b/g, '[REDACTED]');
+    .replace(/((?:Bearer|Basic|Token)\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[REDACTED]')
+    .replace(/((?:api[_-]?key|access[_-]?token|token|secret|key)\s*[:=]\s*["']?)[^\s"'&;]{6,}/gi, '$1[REDACTED]')
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16})\b/g, '[REDACTED]');
 
   for (const secret of knownSecrets) {
     if (secret && secret.length >= 6) {

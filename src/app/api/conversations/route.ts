@@ -6,8 +6,16 @@ import {
   createConversationForUser,
   listConversationsByUser,
 } from '@/lib/repositories/postgresRepository';
+import {
+  assertSafeEntityId,
+  BadRequestError,
+  readBoundedJsonBody,
+  stripNullBytes,
+} from '@/lib/security/http';
 
 export const dynamic = 'force-dynamic';
+
+const MAX_DOCUMENT_IDS_PER_REQUEST = 50;
 
 export async function GET(): Promise<NextResponse> {
   const readiness = getBackendReadiness();
@@ -55,26 +63,33 @@ export async function POST(request: Request): Promise<NextResponse> {
       avatarUrl: session.user.image,
     });
 
-    const body = (await request.json().catch(() => null)) as {
-      id?: string;
-      title?: string;
-      documentIds?: string[];
-    } | null;
+    let body: {
+      id?: unknown;
+      title?: unknown;
+      documentIds?: unknown;
+    } = {};
+    try {
+      body = await readBoundedJsonBody(request, 64 * 1024);
+    } catch (err) {
+      if (!(err instanceof BadRequestError && err.message === 'Request body must not be empty.')) {
+        throw err;
+      }
+    }
 
     const convId =
-      body && typeof body.id === 'string' && /^[a-zA-Z0-9_-]{6,80}$/.test(body.id.trim())
-        ? body.id.trim()
+      typeof body.id === 'string' && body.id.trim().length > 0
+        ? assertSafeEntityId(body.id.trim(), 'conversation ID')
         : `conv_${crypto.randomUUID()}`;
 
-    const title =
-      body && typeof body.title === 'string' && body.title.trim()
-        ? body.title.trim().slice(0, 200)
-        : 'New Document Analysis';
+    const rawTitle = typeof body.title === 'string' ? stripNullBytes(body.title).trim() : '';
+    const title = rawTitle ? rawTitle.slice(0, 200) : 'New Document Analysis';
 
-    const documentIds =
-      body && Array.isArray(body.documentIds)
-        ? body.documentIds.filter((id): id is string => typeof id === 'string')
-        : [];
+    const documentIds = Array.isArray(body.documentIds)
+      ? body.documentIds
+          .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+          .slice(0, MAX_DOCUMENT_IDS_PER_REQUEST)
+          .map((id) => assertSafeEntityId(id, 'document ID'))
+      : [];
 
     const conversation = await createConversationForUser({
       id: convId,

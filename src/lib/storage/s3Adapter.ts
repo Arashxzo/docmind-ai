@@ -53,16 +53,32 @@ export function sanitizePdfFileName(fileName: string): string {
   return base.toLowerCase().endsWith('.pdf') ? base : `${base}.pdf`;
 }
 
+export function sanitizeDocumentFileName(fileName: string, mimeType?: string): string {
+  const lowerMime = mimeType?.toLowerCase();
+  if (lowerMime === 'image/png') {
+    const base = sanitizePathSegment(fileName, 'image.png');
+    return base.toLowerCase().endsWith('.png') ? base : `${base}.png`;
+  }
+  if (lowerMime === 'image/jpeg') {
+    const base = sanitizePathSegment(fileName, 'image.jpg');
+    return base.toLowerCase().endsWith('.jpg') || base.toLowerCase().endsWith('.jpeg')
+      ? base
+      : `${base}.jpg`;
+  }
+  return sanitizePdfFileName(fileName);
+}
+
 export function buildDocumentObjectKey(params: {
   userId: string;
   workspaceId: string;
   documentId: string;
   fileName: string;
+  mimeType?: string;
 }): string {
   const userSeg = sanitizePathSegment(params.userId, 'user');
   const wsSeg = sanitizePathSegment(params.workspaceId, 'workspace');
   const docSeg = sanitizePathSegment(params.documentId, 'doc');
-  const fileSeg = sanitizePdfFileName(params.fileName);
+  const fileSeg = sanitizeDocumentFileName(params.fileName, params.mimeType);
   return `users/${userSeg}/workspaces/${wsSeg}/documents/${docSeg}/${fileSeg}`;
 }
 
@@ -78,9 +94,14 @@ export function assertSafeObjectKey(key: string): string {
   return trimmed;
 }
 
-function buildContentDisposition(fileName?: string): string {
-  const safeName = sanitizePdfFileName(fileName ?? 'document.pdf').replaceAll('"', '');
-  return `inline; filename="${safeName}"`;
+function buildContentDisposition(
+  fileName?: string,
+  disposition: 'inline' | 'attachment' = 'inline',
+  mimeType?: string,
+): string {
+  const safeName = sanitizeDocumentFileName(fileName ?? 'document', mimeType).replaceAll('"', '');
+  const mode = disposition === 'attachment' ? 'attachment' : 'inline';
+  return `${mode}; filename="${safeName}"`;
 }
 
 function isNotFoundError(err: unknown): boolean {
@@ -284,18 +305,35 @@ export class S3CompatibleObjectStorage implements ObjectStorageService {
     }
   }
 
-  async getObjectBuffer(rawKey: string): Promise<Uint8Array> {
+  async getObjectBuffer(rawKey: string, options?: { maxBytes?: number }): Promise<Uint8Array> {
     const key = assertSafeObjectKey(rawKey);
+    const maxBytes = options?.maxBytes ?? 100 * 1024 * 1024;
     try {
       const command = new GetObjectCommand({
         Bucket: this.bucket,
         Key: key,
       });
       const result = await this.client.send(command);
+      if (
+        typeof result.ContentLength === 'number' &&
+        Number.isFinite(result.ContentLength) &&
+        result.ContentLength > maxBytes
+      ) {
+        throw new ObjectStorageError(
+          'STORAGE_FAILURE',
+          `Stored document object exceeds maximum allowed read size (${Math.round(maxBytes / (1024 * 1024))} MB).`,
+        );
+      }
       if (!result.Body) {
         throw new ObjectStorageError('NOT_FOUND', 'Requested PDF object body was empty.');
       }
       const bytes = await result.Body.transformToByteArray();
+      if (bytes.byteLength > maxBytes) {
+        throw new ObjectStorageError(
+          'STORAGE_FAILURE',
+          `Stored document object exceeds maximum allowed read size (${Math.round(maxBytes / (1024 * 1024))} MB).`,
+        );
+      }
       return bytes;
     } catch (err) {
       if (err instanceof ObjectStorageError) throw err;
@@ -333,12 +371,14 @@ export class S3CompatibleObjectStorage implements ObjectStorageService {
   async getPresignedDownloadUrl(input: PresignedDownloadInput): Promise<PresignedUrlResult> {
     const key = assertSafeObjectKey(input.key);
     const expiresInSeconds = Math.min(Math.max(input.expiresInSeconds ?? 180, 60), 900);
+    const contentType = input.contentType ?? 'application/pdf';
+    const disposition = input.disposition ?? 'inline';
     try {
       const command = new GetObjectCommand({
         Bucket: this.bucket,
         Key: key,
-        ResponseContentType: 'application/pdf',
-        ResponseContentDisposition: buildContentDisposition(input.fileName),
+        ResponseContentType: contentType,
+        ResponseContentDisposition: buildContentDisposition(input.fileName, disposition, contentType),
       });
       const url = await this.presigner(this.client, command, {
         expiresIn: expiresInSeconds,

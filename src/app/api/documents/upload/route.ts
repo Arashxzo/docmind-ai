@@ -12,9 +12,17 @@ import {
   createDocumentRecord,
   findDuplicateUserDocument,
 } from '@/lib/repositories/postgresRepository';
+import {
+  assertSafeEntityId,
+  PayloadTooLargeError,
+  stripNullBytes,
+} from '@/lib/security/http';
+import { enforceRateLimit } from '@/lib/security/rateLimiter';
 import { buildDocumentObjectKey, getObjectStorage } from '@/lib/storage';
 
 export const dynamic = 'force-dynamic';
+
+const MULTIPART_OVERHEAD_BYTES = 256 * 1024;
 
 export async function POST(request: Request): Promise<NextResponse> {
   const csrfError = assertSameOriginMutation(request);
@@ -35,6 +43,24 @@ export async function POST(request: Request): Promise<NextResponse> {
 
   try {
     const session = await requireServerSession();
+    await enforceRateLimit({
+      request,
+      scope: 'upload',
+      userId: session.user.id,
+    });
+
+    const limits = getOcrLimitsConfig();
+    const contentLengthHeader = request.headers.get('content-length');
+    if (contentLengthHeader) {
+      const declaredLength = Number.parseInt(contentLengthHeader, 10);
+      if (
+        Number.isFinite(declaredLength) &&
+        declaredLength > limits.maxFileSizeBytes + MULTIPART_OVERHEAD_BYTES
+      ) {
+        throw new PayloadTooLargeError(limits.maxFileSizeBytes);
+      }
+    }
+
     const workspace = await ensureUserWorkspace({
       userId: session.user.id,
       userName: session.user.name,
@@ -53,10 +79,10 @@ export async function POST(request: Request): Promise<NextResponse> {
       );
     }
 
-    const limits = getOcrLimitsConfig();
+    const cleanFileName = stripNullBytes(fileEntry.name).slice(0, 240);
     const metaValidation = validateSupportedDocumentMetadata(
       {
-        name: fileEntry.name,
+        name: cleanFileName,
         type: fileEntry.type,
         size: fileEntry.size,
       },
@@ -69,11 +95,15 @@ export async function POST(request: Request): Promise<NextResponse> {
           error: metaValidation.reason ?? 'Invalid document file.',
           code: metaValidation.code ?? 'INVALID_TYPE',
         },
-        { status: 400 },
+        { status: metaValidation.code === 'FILE_TOO_LARGE' ? 413 : 400 },
       );
     }
 
     const buffer = await fileEntry.arrayBuffer();
+    if (buffer.byteLength > limits.maxFileSizeBytes) {
+      throw new PayloadTooLargeError(limits.maxFileSizeBytes);
+    }
+
     const bytes = new Uint8Array(buffer);
     const detectedMimeType = detectDocumentMagicMimeType(bytes);
 
@@ -94,7 +124,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     ) {
       return NextResponse.json(
         {
-          error: `File signature mismatch: "${fileEntry.name}" appears to be ${detectedMimeType} instead of ${metaValidation.detectedMimeType}.`,
+          error: `File signature mismatch: "${cleanFileName}" appears to be ${detectedMimeType} instead of ${metaValidation.detectedMimeType}.`,
           code: 'INVALID_SIGNATURE',
         },
         { status: 400 },
@@ -104,7 +134,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     const contentHash = await computeSha256Hex(buffer);
     const existingDuplicate = await findDuplicateUserDocument(session.user.id, {
       contentHash,
-      fileName: fileEntry.name,
+      fileName: cleanFileName,
       fileSizeBytes: fileEntry.size,
     });
 
@@ -120,13 +150,13 @@ export async function POST(request: Request): Promise<NextResponse> {
     }
 
     const rawRequestedId =
-      typeof requestedIdEntry === 'string' && /^[a-zA-Z0-9_-]{8,80}$/.test(requestedIdEntry.trim())
-        ? requestedIdEntry.trim()
+      typeof requestedIdEntry === 'string' && requestedIdEntry.trim().length > 0
+        ? assertSafeEntityId(requestedIdEntry.trim(), 'document ID')
         : `doc_${crypto.randomUUID()}`;
 
     const category =
-      typeof categoryEntry === 'string' && categoryEntry.trim().length > 0
-        ? categoryEntry.trim().slice(0, 64)
+      typeof categoryEntry === 'string' && stripNullBytes(categoryEntry).trim().length > 0
+        ? stripNullBytes(categoryEntry).trim().slice(0, 64)
         : 'Research';
 
     const storage = getObjectStorage();
@@ -134,7 +164,8 @@ export async function POST(request: Request): Promise<NextResponse> {
       userId: session.user.id,
       workspaceId: workspace.id,
       documentId: rawRequestedId,
-      fileName: fileEntry.name,
+      fileName: cleanFileName,
+      mimeType: detectedMimeType,
     });
 
     await storage.putObject({
@@ -149,7 +180,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     });
 
     const cleanTitle =
-      stripDocumentExtension(fileEntry.name).replace(/[-_]+/g, ' ').trim() || fileEntry.name;
+      stripDocumentExtension(cleanFileName).replace(/[-_]+/g, ' ').trim() || cleanFileName;
 
     const isImage = detectedMimeType === 'image/png' || detectedMimeType === 'image/jpeg';
 
@@ -159,7 +190,7 @@ export async function POST(request: Request): Promise<NextResponse> {
         workspaceId: workspace.id,
         ownerUserId: session.user.id,
         title: cleanTitle,
-        fileName: fileEntry.name,
+        fileName: cleanFileName,
         fileSizeBytes: fileEntry.size,
         mimeType: detectedMimeType,
         pageCount: isImage ? 1 : 0,
@@ -177,7 +208,10 @@ export async function POST(request: Request): Promise<NextResponse> {
           : 'Stored in private object storage · Extracting PDF text',
       });
 
-      return NextResponse.json({ document: created }, { status: 201 });
+      return NextResponse.json(
+        { document: created },
+        { status: 201, headers: { 'Cache-Control': 'no-store' } },
+      );
     } catch (dbErr) {
       // Compensate by removing orphan S3 object if PostgreSQL insert fails
       await storage.deleteObject(storageKey).catch(() => undefined);

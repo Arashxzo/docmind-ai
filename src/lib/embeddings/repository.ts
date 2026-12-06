@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { getDb } from '@/lib/db';
 import {
   documentChunkEmbeddings,
@@ -498,12 +498,13 @@ export async function listDocumentEmbeddingStatusesForUser(params: {
 
   const docIds = userDocs.map((d) => d.id);
 
-  const [embRows, jobRows] = await Promise.all([
+  const [embCounts, jobRows] = await Promise.all([
     db
       .select({
         documentId: documentChunkEmbeddings.documentId,
         configFingerprint: documentChunkEmbeddings.configFingerprint,
         status: documentChunkEmbeddings.status,
+        rowCount: sql<number>`count(*)::int`,
       })
       .from(documentChunkEmbeddings)
       .where(
@@ -511,6 +512,11 @@ export async function listDocumentEmbeddingStatusesForUser(params: {
           eq(documentChunkEmbeddings.ownerUserId, params.userId),
           inArray(documentChunkEmbeddings.documentId, docIds),
         ),
+      )
+      .groupBy(
+        documentChunkEmbeddings.documentId,
+        documentChunkEmbeddings.configFingerprint,
+        documentChunkEmbeddings.status,
       ),
     db
       .select()
@@ -524,19 +530,25 @@ export async function listDocumentEmbeddingStatusesForUser(params: {
       .orderBy(desc(documentEmbeddingJobs.updatedAt)),
   ]);
 
-  return userDocs.map((doc) => {
-    const docEmbs = embRows.filter((e) => e.documentId === doc.id);
-    const activeEmbs = params.activeFingerprint
-      ? docEmbs.filter((e) => e.configFingerprint === params.activeFingerprint)
-      : [];
-    const staleEmbeddingsCount = params.activeFingerprint
-      ? docEmbs.filter(
-          (e) => e.configFingerprint !== params.activeFingerprint && e.status === 'ready',
-        ).length
-      : docEmbs.filter((e) => e.status === 'ready').length;
+  const STALE_EMBEDDING_JOB_MS = 15 * 60_000;
+  const nowMs = Date.now();
 
-    const readyChunks = activeEmbs.filter((e) => e.status === 'ready').length;
-    const failedChunks = activeEmbs.filter((e) => e.status === 'failed').length;
+  return userDocs.map((doc) => {
+    const docCounts = embCounts.filter((e) => e.documentId === doc.id);
+    let readyChunks = 0;
+    let failedChunks = 0;
+    let staleEmbeddingsCount = 0;
+
+    for (const row of docCounts) {
+      const count = Number(row.rowCount) || 0;
+      if (params.activeFingerprint && row.configFingerprint === params.activeFingerprint) {
+        if (row.status === 'ready') readyChunks += count;
+        else if (row.status === 'failed') failedChunks += count;
+      } else if (row.status === 'ready') {
+        staleEmbeddingsCount += count;
+      }
+    }
+
     const totalChunks = doc.chunkCount;
 
     const matchingJob = params.activeFingerprint
@@ -550,14 +562,17 @@ export async function listDocumentEmbeddingStatusesForUser(params: {
       ? `${doc.id}::${params.activeFingerprint}`
       : '';
     const isRunningInMemory = activeKey ? Boolean(params.activeJobKeys?.has(activeKey)) : false;
+    const isJobStale =
+      Boolean(matchingJob?.updatedAt) &&
+      nowMs - matchingJob!.updatedAt.getTime() > STALE_EMBEDDING_JOB_MS;
 
     let jobStatus: DocumentEmbeddingJobStatus = matchingJob?.status ?? 'idle';
     if (
       (jobStatus === 'processing' || jobStatus === 'queued') &&
       !isRunningInMemory &&
-      params.activeJobKeys !== undefined
+      (params.activeJobKeys !== undefined || isJobStale)
     ) {
-      // Server restarted mid-job: reconcile honestly
+      // Server restarted or background job timed out mid-run: reconcile honestly
       jobStatus = readyChunks > 0 ? 'partial' : 'idle';
     } else if (jobStatus === 'idle' && totalChunks > 0 && readyChunks >= totalChunks) {
       jobStatus = 'ready';

@@ -1,4 +1,8 @@
 import { redactSecretsFromText } from '@/lib/security/encryption';
+import {
+  readSafeDotPath,
+  sanitizePlainJsonRecord,
+} from '@/lib/security/http';
 import { postOcrRequest } from '../httpClient';
 import {
   type OcrAdapterRuntimeOptions,
@@ -22,24 +26,6 @@ export const HEALTH_PROBE_PNG_BYTES = Uint8Array.from(
     'base64',
   ),
 );
-
-function readPath(obj: unknown, dotPath: string): unknown {
-  const parts = dotPath.split('.').filter(Boolean);
-  let current: unknown = obj;
-  for (const part of parts) {
-    if (current === null || current === undefined) return undefined;
-    if (Array.isArray(current)) {
-      const idx = Number.parseInt(part, 10);
-      if (!Number.isInteger(idx) || idx < 0 || idx >= current.length) return undefined;
-      current = current[idx];
-    } else if (typeof current === 'object') {
-      current = (current as Record<string, unknown>)[part];
-    } else {
-      return undefined;
-    }
-  }
-  return current;
-}
 
 export function extractTextFromOcrPayload(
   payload: unknown,
@@ -81,7 +67,7 @@ export function extractTextFromOcrPayload(
       : null;
 
   if (customPath) {
-    const value = readPath(payload, customPath);
+    const value = readSafeDotPath(payload, customPath);
     if (typeof value !== 'string') {
       throw new OcrProviderError({
         code: 'INVALID_RESPONSE',
@@ -139,13 +125,13 @@ export function extractTextFromOcrPayload(
   }
 
   // Google Cloud Vision annotate format: { responses: [{ fullTextAnnotation: { text: "..." } }] }
-  const visionText = readPath(record, 'responses.0.fullTextAnnotation.text');
+  const visionText = readSafeDotPath(record, 'responses.0.fullTextAnnotation.text');
   if (typeof visionText === 'string') {
     return { text: visionText, model: config.model };
   }
 
   // Azure Document Intelligence format: { analyzeResult: { content: "..." } }
-  const azureContent = readPath(record, 'analyzeResult.content');
+  const azureContent = readSafeDotPath(record, 'analyzeResult.content');
   if (typeof azureContent === 'string') {
     return { text: azureContent, model: config.model };
   }
@@ -163,7 +149,7 @@ export function extractTextFromOcrPayload(
     }
   }
 
-  const nestedDataText = readPath(record, 'data.text');
+  const nestedDataText = readSafeDotPath(record, 'data.text');
   if (typeof nestedDataText === 'string') {
     return {
       text: nestedDataText,
@@ -276,12 +262,12 @@ export class GenericHttpOcrAdapter implements OcrProviderAdapter {
         'Content-Type': 'application/json',
         ...authHeaders,
       };
-      const extraFields =
-        opts.extraFields && typeof opts.extraFields === 'object' && !Array.isArray(opts.extraFields)
-          ? (opts.extraFields as Record<string, unknown>)
-          : {};
+      const extraFields = sanitizePlainJsonRecord(opts.extraFields, {
+        reservedKeys: ['model', 'fileName', 'mimeType', 'pageNumber', 'imageBase64', 'dataUri'],
+      });
       buildBody = () =>
         JSON.stringify({
+          ...extraFields,
           ...(config.model ? { model: config.model } : {}),
           fileName: input.fileName,
           mimeType: input.mimeType,
@@ -289,7 +275,6 @@ export class GenericHttpOcrAdapter implements OcrProviderAdapter {
           ...(input.languageHint ? { language: input.languageHint } : {}),
           imageBase64: base64Data,
           dataUri,
-          ...extraFields,
         });
     } else {
       // Default: multipart/form-data
@@ -298,10 +283,9 @@ export class GenericHttpOcrAdapter implements OcrProviderAdapter {
         typeof opts.fileFieldName === 'string' && opts.fileFieldName.trim().length > 0
           ? opts.fileFieldName.trim()
           : 'file';
-      const extraFields =
-        opts.extraFields && typeof opts.extraFields === 'object' && !Array.isArray(opts.extraFields)
-          ? (opts.extraFields as Record<string, unknown>)
-          : {};
+      const extraFields = sanitizePlainJsonRecord(opts.extraFields, {
+        reservedKeys: [fileFieldName, 'model', 'language'],
+      });
 
       buildBody = () => {
         const form = new FormData();

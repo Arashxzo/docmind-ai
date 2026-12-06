@@ -8,6 +8,11 @@ import {
   type UpsertPersonalProviderInput,
   upsertPersonalProviderConfig,
 } from '@/lib/embeddings/configResolver';
+import {
+  readBoundedJsonBody,
+  sanitizePlainJsonRecord,
+  stripNullBytes,
+} from '@/lib/security/http';
 
 export const dynamic = 'force-dynamic';
 
@@ -62,16 +67,10 @@ export async function PUT(request: Request): Promise<NextResponse> {
       avatarUrl: session.user.image,
     });
 
-    const body = (await request.json().catch(() => null)) as
-      | Partial<UpsertPersonalProviderInput>
-      | null;
-
-    if (!body || typeof body !== 'object') {
-      return NextResponse.json(
-        { error: 'Invalid provider configuration payload.', code: 'BAD_REQUEST' },
-        { status: 400 },
-      );
-    }
+    const body = (await readBoundedJsonBody<Record<string, unknown>>(
+      request,
+      64 * 1024,
+    )) as Partial<UpsertPersonalProviderInput>;
 
     if (
       typeof body.providerId !== 'string' ||
@@ -107,13 +106,17 @@ export async function PUT(request: Request): Promise<NextResponse> {
       userId: session.user.id,
       workspaceId: workspace.id,
       input: {
-        providerId: body.providerId,
-        displayName: typeof body.displayName === 'string' ? body.displayName : undefined,
-        baseUrl: body.baseUrl,
-        endpointPath: typeof body.endpointPath === 'string' ? body.endpointPath : undefined,
+        providerId: stripNullBytes(body.providerId),
+        displayName:
+          typeof body.displayName === 'string'
+            ? stripNullBytes(body.displayName).slice(0, 120)
+            : undefined,
+        baseUrl: stripNullBytes(body.baseUrl),
+        endpointPath:
+          typeof body.endpointPath === 'string' ? stripNullBytes(body.endpointPath) : undefined,
         apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
         clearApiKey: Boolean(body.clearApiKey),
-        model: body.model,
+        model: stripNullBytes(body.model),
         dimensions: body.dimensions,
         timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : undefined,
         batchSize: typeof body.batchSize === 'number' ? body.batchSize : undefined,
@@ -122,11 +125,13 @@ export async function PUT(request: Request): Promise<NextResponse> {
           body.providerOptions &&
           typeof body.providerOptions === 'object' &&
           !Array.isArray(body.providerOptions)
-            ? body.providerOptions
+            ? sanitizePlainJsonRecord(body.providerOptions)
             : undefined,
         normalizationStrategy: body.normalizationStrategy === 'l2' ? 'l2' : 'none',
         embeddingVersion:
-          typeof body.embeddingVersion === 'string' ? body.embeddingVersion : 'v1',
+          typeof body.embeddingVersion === 'string'
+            ? stripNullBytes(body.embeddingVersion).slice(0, 40)
+            : 'v1',
         isEnabled: body.isEnabled !== undefined ? Boolean(body.isEnabled) : true,
       },
     });

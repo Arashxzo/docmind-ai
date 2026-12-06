@@ -232,6 +232,13 @@ export async function semanticSearchDocuments(
       message: 'Search query cannot be empty.',
     });
   }
+  if (trimmedQuery.length > 8_000) {
+    throw new EmbeddingProviderError({
+      code: 'INVALID_CONFIG',
+      providerId: 'rag',
+      message: 'Search query exceeds maximum allowed length (8000 characters).',
+    });
+  }
 
   const ownsWorkspace = await deps.verifyWorkspaceOwnership(params.userId, params.workspaceId);
   if (!ownsWorkspace) {

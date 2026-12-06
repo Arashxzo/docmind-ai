@@ -1,4 +1,8 @@
 import {
+  filterSafeCustomHeaders,
+  sanitizePlainJsonRecord,
+} from '@/lib/security/http';
+import {
   normalizeEndpointPath,
   validateAndNormalizeVector,
   validateCommonEmbeddingConfig,
@@ -68,22 +72,19 @@ export class OpenAiCompatibleEmbeddingAdapter implements EmbeddingProviderAdapte
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${config.apiKey ?? ''}`,
-      ...(config.customHeaders ?? {}),
+      ...filterSafeCustomHeaders(config.customHeaders),
     };
 
     const sendDimensions = config.providerOptions?.sendDimensions !== false;
-    const extraBody =
-      config.providerOptions?.extraBody &&
-      typeof config.providerOptions.extraBody === 'object' &&
-      !Array.isArray(config.providerOptions.extraBody)
-        ? (config.providerOptions.extraBody as Record<string, unknown>)
-        : undefined;
+    const extraBody = sanitizePlainJsonRecord(config.providerOptions?.extraBody, {
+      reservedKeys: ['model', 'input'],
+    });
 
     const payload: Record<string, unknown> = {
+      ...extraBody,
       model: config.model,
       input: texts.length === 1 ? texts[0] : texts,
       ...(sendDimensions ? { dimensions: config.dimensions } : {}),
-      ...(extraBody ?? {}),
     };
 
     const raw = (await postEmbeddingJson({

@@ -6,8 +6,15 @@ import {
   deleteConversationForUser,
   updateConversationForUser,
 } from '@/lib/repositories/postgresRepository';
+import {
+  assertSafeEntityId,
+  readBoundedJsonBody,
+  stripNullBytes,
+} from '@/lib/security/http';
 
 export const dynamic = 'force-dynamic';
+
+const MAX_DOCUMENT_IDS_PER_REQUEST = 50;
 
 export async function PATCH(
   request: Request,
@@ -31,20 +38,23 @@ export async function PATCH(
   try {
     const session = await requireServerSession();
     const { id } = await context.params;
-    const body = (await request.json().catch(() => null)) as {
-      documentIds?: string[];
-      title?: string;
-    } | null;
+    const safeId = assertSafeEntityId(id, 'conversation ID');
+    const body = await readBoundedJsonBody<{
+      documentIds?: unknown;
+      title?: unknown;
+    }>(request, 64 * 1024);
 
-    if (!body) {
-      return NextResponse.json({ error: 'Invalid request body.', code: 'BAD_REQUEST' }, { status: 400 });
-    }
-
-    const updated = await updateConversationForUser(session.user.id, id, {
+    const updated = await updateConversationForUser(session.user.id, safeId, {
       documentIds: Array.isArray(body.documentIds)
-        ? body.documentIds.filter((d): d is string => typeof d === 'string')
+        ? body.documentIds
+            .filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+            .slice(0, MAX_DOCUMENT_IDS_PER_REQUEST)
+            .map((d) => assertSafeEntityId(d, 'document ID'))
         : undefined,
-      title: typeof body.title === 'string' ? body.title.slice(0, 200) : undefined,
+      title:
+        typeof body.title === 'string'
+          ? stripNullBytes(body.title).slice(0, 200)
+          : undefined,
     });
 
     if (!updated) {
@@ -82,7 +92,8 @@ export async function DELETE(
   try {
     const session = await requireServerSession();
     const { id } = await context.params;
-    const deleted = await deleteConversationForUser(session.user.id, id);
+    const safeId = assertSafeEntityId(id, 'conversation ID');
+    const deleted = await deleteConversationForUser(session.user.id, safeId);
 
     if (!deleted) {
       return NextResponse.json(
@@ -91,7 +102,7 @@ export async function DELETE(
       );
     }
 
-    return NextResponse.json({ deleted: true, id });
+    return NextResponse.json({ deleted: true, id: safeId });
   } catch (err) {
     return toSafeApiErrorResponse(err, 'Failed to delete conversation.');
   }

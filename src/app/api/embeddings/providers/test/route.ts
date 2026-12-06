@@ -8,6 +8,8 @@ import {
   type UpsertPersonalProviderInput,
 } from '@/lib/embeddings/configResolver';
 import { runEmbeddingProviderDiagnostics } from '@/lib/embeddings/diagnostics';
+import { BadRequestError, readBoundedJsonBody } from '@/lib/security/http';
+import { enforceRateLimit } from '@/lib/security/rateLimiter';
 
 export const dynamic = 'force-dynamic';
 
@@ -29,15 +31,29 @@ export async function POST(request: Request): Promise<NextResponse> {
 
   try {
     const session = await requireServerSession();
+    await enforceRateLimit({
+      request,
+      scope: 'provider_test',
+      userId: session.user.id,
+    });
+
     const workspace = await ensureUserWorkspace({
       userId: session.user.id,
       userName: session.user.name,
       avatarUrl: session.user.image,
     });
 
-    const body = (await request.json().catch(() => undefined)) as
-      | (Partial<UpsertPersonalProviderInput> & { scope?: 'personal' | 'global' })
-      | undefined;
+    let body: (Partial<UpsertPersonalProviderInput> & { scope?: 'personal' | 'global' }) | undefined;
+    try {
+      body = (await readBoundedJsonBody<Record<string, unknown>>(
+        request,
+        64 * 1024,
+      )) as Partial<UpsertPersonalProviderInput> & { scope?: 'personal' | 'global' };
+    } catch (err) {
+      if (!(err instanceof BadRequestError && err.message === 'Request body must not be empty.')) {
+        throw err;
+      }
+    }
 
     const { config, persistDiagnosticsForPersonal } = await buildProviderConfigForTest({
       userId: session.user.id,
@@ -51,9 +67,10 @@ export async function POST(request: Request): Promise<NextResponse> {
       await recordPersonalProviderDiagnostics(session.user.id, diagnostics).catch(() => undefined);
     }
 
-    return NextResponse.json({ diagnostics }, {
-      headers: { 'Cache-Control': 'no-store' },
-    });
+    return NextResponse.json(
+      { diagnostics },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
   } catch (err) {
     return toSafeApiErrorResponse(err, 'Failed to test embedding provider connectivity.');
   }

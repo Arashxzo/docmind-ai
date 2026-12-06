@@ -3,8 +3,16 @@ import { getBackendReadiness } from '@/lib/config/env';
 import { assertSameOriginMutation, toSafeApiErrorResponse } from '@/lib/auth/security';
 import { ensureUserWorkspace, requireServerSession } from '@/lib/auth/session';
 import { triggerWorkspaceReembedding } from '@/lib/embeddings/pipeline';
+import {
+  assertSafeEntityId,
+  BadRequestError,
+  readBoundedJsonBody,
+} from '@/lib/security/http';
+import { enforceRateLimit } from '@/lib/security/rateLimiter';
 
 export const dynamic = 'force-dynamic';
+
+const MAX_REEMBED_DOCUMENT_IDS = 100;
 
 export async function POST(request: Request): Promise<NextResponse> {
   const csrfError = assertSameOriginMutation(request);
@@ -24,20 +32,42 @@ export async function POST(request: Request): Promise<NextResponse> {
 
   try {
     const session = await requireServerSession();
+    await enforceRateLimit({
+      request,
+      scope: 'embedding',
+      userId: session.user.id,
+    });
+
     const workspace = await ensureUserWorkspace({
       userId: session.user.id,
       userName: session.user.name,
       avatarUrl: session.user.image,
     });
 
-    const body = (await request.json().catch(() => null)) as {
-      documentIds?: unknown;
-    } | null;
+    let body: { documentIds?: unknown } = {};
+    try {
+      body = await readBoundedJsonBody<{ documentIds?: unknown }>(request, 64 * 1024);
+    } catch (err) {
+      if (!(err instanceof BadRequestError && err.message === 'Request body must not be empty.')) {
+        throw err;
+      }
+    }
 
-    const documentIds =
-      body && Array.isArray(body.documentIds)
-        ? body.documentIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
-        : undefined;
+    if (Array.isArray(body.documentIds) && body.documentIds.length > MAX_REEMBED_DOCUMENT_IDS) {
+      return NextResponse.json(
+        {
+          error: `A maximum of ${MAX_REEMBED_DOCUMENT_IDS} documents can be queued per batch.`,
+          code: 'BAD_REQUEST',
+        },
+        { status: 400 },
+      );
+    }
+
+    const documentIds = Array.isArray(body.documentIds)
+      ? body.documentIds
+          .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+          .map((id) => assertSafeEntityId(id, 'document ID'))
+      : undefined;
 
     const queued = await triggerWorkspaceReembedding({
       userId: session.user.id,

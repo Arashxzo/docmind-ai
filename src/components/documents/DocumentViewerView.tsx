@@ -174,8 +174,8 @@ export function DocumentViewerView({ documentId }: { documentId: string }) {
       handleSelectHighlight(cit.highlightId ?? '', cit.pageNumber);
     } else {
       router.push(
-        `/documents/${cit.documentId}?page=${cit.pageNumber}${
-          cit.highlightId ? `&highlight=${cit.highlightId}` : ''
+        `/documents/${encodeURIComponent(cit.documentId)}?page=${cit.pageNumber}${
+          cit.highlightId ? `&highlight=${encodeURIComponent(cit.highlightId)}` : ''
         }`,
       );
     }

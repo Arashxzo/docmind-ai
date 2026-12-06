@@ -7,6 +7,8 @@ import {
   embedDocumentForUser,
 } from '@/lib/embeddings/pipeline';
 import { getUserDocumentById } from '@/lib/repositories/postgresRepository';
+import { assertSafeEntityId } from '@/lib/security/http';
+import { enforceRateLimit } from '@/lib/security/rateLimiter';
 
 export const dynamic = 'force-dynamic';
 
@@ -31,6 +33,12 @@ export async function POST(
 
   try {
     const session = await requireServerSession();
+    await enforceRateLimit({
+      request,
+      scope: 'embedding',
+      userId: session.user.id,
+    });
+
     const workspace = await ensureUserWorkspace({
       userId: session.user.id,
       userName: session.user.name,
@@ -38,7 +46,8 @@ export async function POST(
     });
 
     const { id } = await context.params;
-    const found = await getUserDocumentById(session.user.id, id);
+    const safeId = assertSafeEntityId(id, 'document ID');
+    const found = await getUserDocumentById(session.user.id, safeId);
     if (!found) {
       return NextResponse.json(
         { error: 'Document not found.', code: 'NOT_FOUND' },
@@ -49,7 +58,7 @@ export async function POST(
     const result = await embedDocumentForUser({
       userId: session.user.id,
       workspaceId: found.document.workspaceId || workspace.id,
-      documentId: id,
+      documentId: safeId,
     });
 
     return NextResponse.json({ result });
@@ -80,7 +89,8 @@ export async function DELETE(
   try {
     const session = await requireServerSession();
     const { id } = await context.params;
-    const found = await getUserDocumentById(session.user.id, id);
+    const safeId = assertSafeEntityId(id, 'document ID');
+    const found = await getUserDocumentById(session.user.id, safeId);
     if (!found) {
       return NextResponse.json(
         { error: 'Document not found.', code: 'NOT_FOUND' },
@@ -90,7 +100,7 @@ export async function DELETE(
 
     const cancelled = await cancelDocumentEmbeddingForUser({
       userId: session.user.id,
-      documentId: id,
+      documentId: safeId,
     });
 
     return NextResponse.json({ cancelled });

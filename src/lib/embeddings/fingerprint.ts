@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
-import { isIP } from 'node:net';
+import { isAllowedOutboundHeaderName } from '@/lib/security/http';
+import {
+  SsrfValidationError,
+  validatePublicProviderUrl,
+} from '@/lib/security/ssrf';
 import {
   type EmbeddingNormalizationStrategy,
   type EmbeddingProviderConfig,
@@ -15,52 +19,6 @@ const FORBIDDEN_LOCAL_PROVIDER_IDS = new Set([
   'onnx',
   'vllm-local',
 ]);
-
-function isPrivateOrLoopbackHostname(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (
-    lower === 'localhost' ||
-    lower === 'localhost.localdomain' ||
-    lower.endsWith('.local') ||
-    lower.endsWith('.internal') ||
-    lower === '0.0.0.0' ||
-    lower === '::' ||
-    lower === '::1'
-  ) {
-    return true;
-  }
-
-  const ipVersion = isIP(lower);
-  if (ipVersion === 4) {
-    const octets = lower.split('.').map((n) => Number.parseInt(n, 10));
-    if (octets.length !== 4 || octets.some((n) => Number.isNaN(n))) return true;
-    const [a, b] = octets;
-    if (a === 127) return true; // Loopback 127.0.0.0/8
-    if (a === 10) return true; // RFC1918 10.0.0.0/8
-    if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918 172.16.0.0/12
-    if (a === 192 && b === 168) return true; // RFC1918 192.168.0.0/16
-    if (a === 169 && b === 254) return true; // Link-local / cloud metadata 169.254.0.0/16
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
-    if (a === 0) return true;
-  }
-
-  if (ipVersion === 6) {
-    if (
-      lower === '::1' ||
-      lower.startsWith('fe80:') ||
-      lower.startsWith('fc') ||
-      lower.startsWith('fd') ||
-      lower.startsWith('::ffff:127.') ||
-      lower.startsWith('::ffff:10.') ||
-      lower.startsWith('::ffff:169.254.') ||
-      lower.startsWith('::ffff:192.168.')
-    ) {
-      return true;
-    }
-  }
-
-  return false;
-}
 
 export function validateOnlineBaseUrl(
   rawUrl: string,
@@ -78,28 +36,21 @@ export function validateOnlineBaseUrl(
 
   let parsed: URL;
   try {
-    parsed = new URL(trimmed);
-  } catch {
+    parsed = validatePublicProviderUrl(trimmed, {
+      allowPrivateUrlsForTest: options?.allowPrivateUrlsForTest,
+    });
+  } catch (err) {
+    if (err instanceof SsrfValidationError) {
+      throw new EmbeddingProviderError({
+        code: 'INVALID_CONFIG',
+        providerId,
+        message: err.message,
+      });
+    }
     throw new EmbeddingProviderError({
       code: 'INVALID_CONFIG',
       providerId,
       message: 'Invalid API base URL. Expected a valid https:// cloud endpoint URL.',
-    });
-  }
-
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new EmbeddingProviderError({
-      code: 'INVALID_CONFIG',
-      providerId,
-      message: 'Unsupported API base URL protocol. Only HTTPS (and HTTP in non-private test setups) is allowed.',
-    });
-  }
-
-  if (parsed.username || parsed.password) {
-    throw new EmbeddingProviderError({
-      code: 'INVALID_CONFIG',
-      providerId,
-      message: 'API base URL must not embed credentials in the URL. Provide API keys separately.',
     });
   }
 
@@ -109,23 +60,6 @@ export function validateOnlineBaseUrl(
       providerId,
       message:
         'Local model runtimes such as Ollama are not supported. DocMind AI requires online cloud-hosted embedding APIs.',
-    });
-  }
-
-  if (!options?.allowPrivateUrlsForTest && isPrivateOrLoopbackHostname(parsed.hostname)) {
-    throw new EmbeddingProviderError({
-      code: 'INVALID_CONFIG',
-      providerId,
-      message:
-        'Private, loopback, and local network addresses are blocked. Configure an online, cloud-hosted HTTPS embedding API endpoint.',
-    });
-  }
-
-  if (!options?.allowPrivateUrlsForTest && parsed.protocol !== 'https:') {
-    throw new EmbeddingProviderError({
-      code: 'INVALID_CONFIG',
-      providerId,
-      message: 'Online cloud embedding providers must use https:// endpoints.',
     });
   }
 
@@ -162,12 +96,11 @@ export function validateCustomHeaders(
         message: `Invalid HTTP header "${k}". Headers cannot contain control or newline characters.`,
       });
     }
-    const lower = k.toLowerCase();
-    if (lower === 'host' || lower === 'content-length') {
+    if (!isAllowedOutboundHeaderName(k)) {
       throw new EmbeddingProviderError({
         code: 'INVALID_CONFIG',
         providerId,
-        message: `Header "${k}" cannot be overridden.`,
+        message: `Header "${k}" is invalid or cannot be overridden.`,
       });
     }
     cleaned[k] = v;

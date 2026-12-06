@@ -1,4 +1,10 @@
 import {
+  filterSafeCustomHeaders,
+  isAllowedOutboundHeaderName,
+  readSafeDotPath,
+  sanitizePlainJsonRecord,
+} from '@/lib/security/http';
+import {
   normalizeEndpointPath,
   validateAndNormalizeVector,
   validateCommonEmbeddingConfig,
@@ -14,32 +20,13 @@ import {
 } from '../types';
 import { mapErrorToDiagnostics } from './openaiCompatible';
 
-function readByDotPath(obj: unknown, pathExpr: string): unknown {
-  const parts = pathExpr.split('.').filter(Boolean);
-  let cursor: unknown = obj;
-  for (const part of parts) {
-    if (part.endsWith('[]')) {
-      const key = part.slice(0, -2);
-      const arr = key
-        ? (cursor as Record<string, unknown> | null)?.[key]
-        : cursor;
-      if (!Array.isArray(arr)) return undefined;
-      const rest = parts.slice(parts.indexOf(part) + 1).join('.');
-      return rest ? arr.map((item) => readByDotPath(item, rest)) : arr;
-    }
-    if (!cursor || typeof cursor !== 'object') return undefined;
-    cursor = (cursor as Record<string, unknown>)[part];
-  }
-  return cursor;
-}
-
 function extractVectorsFromGenericResponse(
   raw: Record<string, unknown>,
   expectedCount: number,
   responseVectorPath?: string,
 ): unknown[] | null {
   if (responseVectorPath) {
-    const custom = readByDotPath(raw, responseVectorPath);
+    const custom = readSafeDotPath(raw, responseVectorPath);
     if (Array.isArray(custom)) {
       if (expectedCount === 1 && custom.length > 0 && typeof custom[0] === 'number') {
         return [custom];
@@ -165,16 +152,19 @@ export class GenericHttpEmbeddingAdapter implements EmbeddingProviderAdapter {
     const url = `${baseUrl}${endpointPath}`;
 
     const opts = config.providerOptions ?? {};
-    const authHeaderName =
+    const rawAuthHeaderName =
       typeof opts.authHeaderName === 'string' && opts.authHeaderName.trim()
         ? opts.authHeaderName.trim()
         : 'Authorization';
+    const authHeaderName = isAllowedOutboundHeaderName(rawAuthHeaderName)
+      ? rawAuthHeaderName
+      : 'Authorization';
     const authScheme =
       typeof opts.authScheme === 'string' ? opts.authScheme.trim() : 'Bearer';
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      ...(config.customHeaders ?? {}),
+      ...filterSafeCustomHeaders(config.customHeaders),
     };
 
     if (config.apiKey && authScheme.toLowerCase() !== 'none') {
@@ -184,11 +174,6 @@ export class GenericHttpEmbeddingAdapter implements EmbeddingProviderAdapter {
           : `${authScheme} ${config.apiKey}`;
     }
 
-    const extraBody =
-      opts.extraBody && typeof opts.extraBody === 'object' && !Array.isArray(opts.extraBody)
-        ? (opts.extraBody as Record<string, unknown>)
-        : {};
-
     const requestFormat =
       typeof opts.requestFormat === 'string' ? opts.requestFormat.toLowerCase() : 'standard';
     const inputField =
@@ -196,30 +181,34 @@ export class GenericHttpEmbeddingAdapter implements EmbeddingProviderAdapter {
         ? opts.inputField.trim()
         : 'input';
 
+    const extraBody = sanitizePlainJsonRecord(opts.extraBody, {
+      reservedKeys: ['model', 'input', 'texts', 'requests', inputField],
+    });
+
     let body: Record<string, unknown>;
     if (requestFormat === 'gemini_batch') {
       body = {
         requests: texts.map((text) => ({
+          ...extraBody,
           model: config.model,
           content: { parts: [{ text }] },
           ...(opts.sendDimensions !== false ? { outputDimensionality: config.dimensions } : {}),
-          ...extraBody,
         })),
       };
     } else if (requestFormat === 'cohere') {
       body = {
+        ...extraBody,
         model: config.model,
         texts,
         input_type: typeof opts.inputType === 'string' ? opts.inputType : 'search_document',
         embedding_types: ['float'],
-        ...extraBody,
       };
     } else {
       body = {
+        ...extraBody,
         ...(opts.sendModel !== false ? { model: config.model } : {}),
         [inputField]: texts,
         ...(opts.sendDimensions === true ? { dimensions: config.dimensions } : {}),
-        ...extraBody,
       };
     }
 

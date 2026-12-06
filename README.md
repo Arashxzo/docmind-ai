@@ -176,6 +176,16 @@ The bucket remains **private** by default. Authenticated users only access PDFs 
 | `OCR_MAX_PAGES` | Optional | `100` | Maximum allowed pages per document (`1`–`500`) |
 | `OCR_MAX_FILE_SIZE_BYTES` | Optional | `26214400` | Maximum upload size in bytes (`25 MB` default) |
 | `OCR_MIN_NATIVE_PAGE_CHARS` | Optional | `25` | Minimum meaningful characters before treating a PDF page as needing OCR |
+| `RATE_LIMIT_ENABLED` | Optional | `true` | Enable PostgreSQL-backed API rate limiting across routes |
+| `RATE_LIMIT_WINDOW_MS` | Optional | `60000` | Fixed/sliding window duration in milliseconds (`1000`–`3600000`) |
+| `RATE_LIMIT_AUTH_PER_WINDOW` | Optional | `20` | Auth mutation attempts per IP/window on `/api/auth/*` |
+| `RATE_LIMIT_CHAT_PER_WINDOW` | Optional | `25` | Chat completion requests per user/window on `/api/chat` |
+| `RATE_LIMIT_UPLOAD_PER_WINDOW` | Optional | `20` | Document uploads & presigns per user/window |
+| `RATE_LIMIT_INGESTION_PER_WINDOW` | Optional | `30` | Ingestion submissions per user/window |
+| `RATE_LIMIT_EMBEDDING_PER_WINDOW` | Optional | `25` | Embedding triggers & bulk re-embed calls per user/window |
+| `RATE_LIMIT_OCR_PER_WINDOW` | Optional | `20` | OCR job & page requests per user/window |
+| `RATE_LIMIT_PROVIDER_TEST_PER_WINDOW` | Optional | `15` | Provider connectivity diagnostics per user/window |
+| `RATE_LIMIT_SEARCH_PER_WINDOW` | Optional | `60` | Semantic search queries per user/window |
 
 ---
 
@@ -421,7 +431,26 @@ This adds:
 
 ### Resumable Execution, Security & Citation Traceability
 
-- **Per-Page Checkpoints & Targeted Retries**: Each page result persists immediately in PostgreSQL (`savePageOcrResult`). Failed or interrupted runs mark the document `ocr_failed` and allow retrying only failed/pending pages (`retryFailedOnly: true`) without re-processing completed or native pages.
+- **Resumable Execution & Checkpoints**: Each page result persists immediately in PostgreSQL (`savePageOcrResult`). Failed or interrupted runs mark the document `ocr_failed` and allow retrying only failed/pending pages (`retryFailedOnly: true`) without re-processing completed or native pages.
 - **Prompt-Injection Defense**: OCR-extracted text passes through normalization and `sanitizeUntrustedDocumentText` before chunking, embedding, and prompt assembly.
 - **OCR Source Attribution**: Semantic retrieval (`src/lib/rag/search.ts`) joins `document_pages.extraction_source` so citations from OCR'd pages and images preserve exact page numbers and surface `[OCR]` tags in chat and the reader.
+
+---
+
+## Phase 9 — Security Hardening, Reliability & Performance
+
+### Core Hardening Controls
+
+- **CSRF & Origin Enforcement**: State-changing endpoints (`/api/*`, including `/api/auth/[...all]` `POST`) enforce `assertSameOriginMutation`, checking `Sec-Fetch-Site`, `Origin`, `Referer`, and rejecting cookie-authenticated mutations missing origin context with `403 FORBIDDEN_ORIGIN`.
+- **PostgreSQL-Backed Distributed Rate Limiting (`0004_phase9_security_rate_limits.sql`)**: Replaces per-process counters with atomic PostgreSQL bucket upserts in `rate_limits` (with graceful in-memory fallback when running offline/IndexedDB mode) and standard `429` + `Retry-After` / `X-RateLimit-*` headers.
+- **SSRF & DNS Rebinding Defense (`src/lib/security/ssrf.ts`)**: All BYO cloud provider HTTP clients (embedding, chat, OCR) enforce HTTPS, block IPv4 loopback/private/link-local/CGNAT/metadata ranges and full/hex-encoded IPv6 private/mapped ranges (`[::1]`, `fc00::/7`, `fe80::/10`, `[::ffff:7f00:1]`), validate runtime DNS resolution before issuing requests, disable automatic redirects, and cap buffered upstream payloads (`readBoundedResponseText`).
+- **AES-256-GCM Credential & Log Hardening**: `src/lib/security/encryption.ts` validates strict 12-byte IV and 16-byte authentication tag lengths on decryption, and `src/lib/security/logger.ts` strips/redacts sensitive credentials and signed URL query tokens before error or event logging.
+- **Payload Bounds, Prototype Safety & File Isolation**: API routes bound JSON body sizes (`readBoundedJsonBody` -> `413 PayloadTooLargeError`), validate entity IDs (`assertSafeEntityId`), sanitize adapter `extraBody`/`extraFields` and custom headers (`sanitizePlainJsonRecord`, `filterSafeCustomHeaders`), reject protocol-relative `//` Markdown links, and serve stored documents with `Content-Security-Policy: sandbox`, `X-Content-Type-Options: nosniff`, and `Cache-Control: private, no-store`.
+- **Database Query & Job Reliability Optimization**: `0004_phase9_security_rate_limits.sql` adds `documents_owner_size_idx` for indexed SQL duplicate detection; embedding status aggregation uses SQL `GROUP BY` instead of loading raw rows into memory; conversation cleanup on delete uses SQL JSONB containment (`@>`); and OCR/embedding runners recover stale jobs (`> 15m`) and acquire atomic in-memory locks before async DB work.
+
+### Applying Phase 9 Migration
+
+```bash
+npm run db:migrate
+```
 

@@ -4,6 +4,12 @@ import { assertSameOriginMutation, toSafeApiErrorResponse } from '@/lib/auth/sec
 import { requireServerSession } from '@/lib/auth/session';
 import { enqueueDocumentEmbedding } from '@/lib/embeddings/pipeline';
 import { saveDocumentIngestionForUser } from '@/lib/repositories/postgresRepository';
+import {
+  assertSafeEntityId,
+  readBoundedJsonBody,
+  stripNullBytes,
+} from '@/lib/security/http';
+import { enforceRateLimit } from '@/lib/security/rateLimiter';
 import type {
   DocumentOcrStatus,
   DocumentPageExtractionSource,
@@ -13,6 +19,9 @@ import type {
 } from '@/types';
 
 export const dynamic = 'force-dynamic';
+
+const MAX_INGESTION_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_CHUNKS_PER_DOCUMENT = 5_000;
 
 interface IngestionPayload {
   status?: 'ready' | 'ocr_required' | 'failed' | 'ocr_failed';
@@ -68,8 +77,18 @@ export async function PUT(
 
   try {
     const session = await requireServerSession();
+    await enforceRateLimit({
+      request,
+      scope: 'ingestion',
+      userId: session.user.id,
+    });
+
     const { id } = await context.params;
-    const body = (await request.json().catch(() => null)) as IngestionPayload | null;
+    const safeId = assertSafeEntityId(id, 'document ID');
+    const body = (await readBoundedJsonBody<Record<string, unknown>>(
+      request,
+      MAX_INGESTION_BODY_BYTES,
+    )) as IngestionPayload;
 
     if (!body || !body.status || !VALID_INGESTION_STATUSES.has(body.status)) {
       return NextResponse.json(
@@ -83,6 +102,26 @@ export async function PUT(
     }
 
     const limits = getOcrLimitsConfig();
+    if (Array.isArray(body.pages) && body.pages.length > limits.maxPagesPerDocument) {
+      return NextResponse.json(
+        {
+          error: `Document contains ${body.pages.length} pages, exceeding the limit of ${limits.maxPagesPerDocument}.`,
+          code: 'PAGE_LIMIT_EXCEEDED',
+        },
+        { status: 400 },
+      );
+    }
+
+    if (Array.isArray(body.chunks) && body.chunks.length > MAX_CHUNKS_PER_DOCUMENT) {
+      return NextResponse.json(
+        {
+          error: `Document chunk count (${body.chunks.length}) exceeds maximum allowed (${MAX_CHUNKS_PER_DOCUMENT}).`,
+          code: 'BAD_REQUEST',
+        },
+        { status: 400 },
+      );
+    }
+
     const pages = Array.isArray(body.pages)
       ? body.pages.map((p, idx) => {
           const source: DocumentPageExtractionSource =
@@ -100,15 +139,19 @@ export async function PUT(
               : source === 'empty' && body.requiresOcr
                 ? 'pending'
                 : 'not_required';
+          const cleanContent = typeof p.content === 'string' ? stripNullBytes(p.content) : '';
           return {
             pageNumber: Number.isFinite(p.pageNumber) ? Math.max(1, Math.trunc(p.pageNumber)) : idx + 1,
-            heading: typeof p.heading === 'string' ? p.heading.slice(0, 300) : `Page ${idx + 1}`,
-            content: typeof p.content === 'string' ? p.content : '',
-            charCount: typeof p.charCount === 'number' ? p.charCount : (p.content ?? '').length,
+            heading:
+              typeof p.heading === 'string'
+                ? stripNullBytes(p.heading).slice(0, 300)
+                : `Page ${idx + 1}`,
+            content: cleanContent,
+            charCount: typeof p.charCount === 'number' ? p.charCount : cleanContent.length,
             isEmpty: Boolean(p.isEmpty),
             extractionSource: source,
             ocrStatus,
-            ocrError: typeof p.ocrError === 'string' ? p.ocrError : undefined,
+            ocrError: typeof p.ocrError === 'string' ? stripNullBytes(p.ocrError).slice(0, 600) : undefined,
             highlights: Array.isArray(p.highlights) ? p.highlights : undefined,
           };
         })
@@ -130,20 +173,24 @@ export async function PUT(
 
     const chunks =
       body.status === 'ready' && Array.isArray(body.chunks)
-        ? body.chunks.map((c, idx) => ({
-            id: typeof c.id === 'string' && c.id.trim() ? c.id.trim() : `chunk_${id}_${idx}`,
-            pageNumber: Number.isFinite(c.pageNumber) ? Math.max(1, Math.trunc(c.pageNumber)) : 1,
-            chunkIndex: Number.isFinite(c.chunkIndex) ? Math.max(0, Math.trunc(c.chunkIndex)) : idx,
-            content: typeof c.content === 'string' ? c.content : '',
-            charLength:
-              typeof c.charLength === 'number'
-                ? Math.max(0, Math.trunc(c.charLength))
-                : (c.content ?? '').length,
-            tokenEstimate:
-              typeof c.tokenEstimate === 'number'
-                ? Math.max(1, Math.trunc(c.tokenEstimate))
-                : Math.max(1, Math.ceil((c.content ?? '').length / 4)),
-          }))
+        ? body.chunks.map((c, idx) => {
+            const cleanChunkContent = typeof c.content === 'string' ? stripNullBytes(c.content) : '';
+            const rawChunkId = typeof c.id === 'string' && c.id.trim() ? c.id.trim() : `chunk_${safeId}_${idx}`;
+            return {
+              id: assertSafeEntityId(rawChunkId, 'chunk ID'),
+              pageNumber: Number.isFinite(c.pageNumber) ? Math.max(1, Math.trunc(c.pageNumber)) : 1,
+              chunkIndex: Number.isFinite(c.chunkIndex) ? Math.max(0, Math.trunc(c.chunkIndex)) : idx,
+              content: cleanChunkContent,
+              charLength:
+                typeof c.charLength === 'number'
+                  ? Math.max(0, Math.trunc(c.charLength))
+                  : cleanChunkContent.length,
+              tokenEstimate:
+                typeof c.tokenEstimate === 'number'
+                  ? Math.max(1, Math.trunc(c.tokenEstimate))
+                  : Math.max(1, Math.ceil(cleanChunkContent.length / 4)),
+            };
+          })
         : [];
 
     const ocrRequiredPages = Array.isArray(body.ocrRequiredPages)
@@ -152,17 +199,19 @@ export async function PUT(
 
     const updated = await saveDocumentIngestionForUser({
       userId: session.user.id,
-      documentId: id,
+      documentId: safeId,
       status: body.status,
       pageCount,
       summary:
         typeof body.summary === 'string'
-          ? body.summary
+          ? stripNullBytes(body.summary).slice(0, 4_000)
           : body.status === 'failed' || body.status === 'ocr_failed'
-            ? body.errorMessage ?? 'Document processing failed.'
+            ? stripNullBytes(body.errorMessage ?? 'Document processing failed.').slice(0, 1_000)
             : '',
       processingStageLabel:
-        typeof body.processingStageLabel === 'string' ? body.processingStageLabel : undefined,
+        typeof body.processingStageLabel === 'string'
+          ? stripNullBytes(body.processingStageLabel).slice(0, 300)
+          : undefined,
       hasExtractableText: Boolean(body.hasExtractableText),
       requiresOcr: Boolean(body.requiresOcr),
       ocrStatus: body.ocrStatus,
@@ -172,7 +221,10 @@ export async function PUT(
       ocrRequiredPages,
       extractedCharCount: Math.max(0, Math.trunc(Number(body.extractedCharCount) || 0)),
       errorCode: body.errorCode,
-      errorMessage: typeof body.errorMessage === 'string' ? body.errorMessage : undefined,
+      errorMessage:
+        typeof body.errorMessage === 'string'
+          ? stripNullBytes(body.errorMessage).slice(0, 1_000)
+          : undefined,
       pages,
       chunks,
     });

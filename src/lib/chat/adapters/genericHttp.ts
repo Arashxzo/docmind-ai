@@ -1,3 +1,9 @@
+import {
+  filterSafeCustomHeaders,
+  isAllowedOutboundHeaderName,
+  readSafeDotPath,
+  sanitizePlainJsonRecord,
+} from '@/lib/security/http';
 import { postChatJson, postChatSseStream } from '../httpClient';
 import {
   type ChatAdapterRuntimeOptions,
@@ -12,26 +18,9 @@ import {
 import { normalizeChatEndpointPath, validateCommonChatConfig } from '../validation';
 import { mapChatErrorToDiagnostics } from './openaiCompatible';
 
-function readByDotPath(obj: unknown, pathExpr: string): unknown {
-  const parts = pathExpr.split('.').filter(Boolean);
-  let cursor: unknown = obj;
-  for (const part of parts) {
-    if (cursor === null || cursor === undefined) return undefined;
-    if (Array.isArray(cursor)) {
-      const idx = Number.parseInt(part, 10);
-      if (!Number.isInteger(idx)) return undefined;
-      cursor = cursor[idx];
-      continue;
-    }
-    if (typeof cursor !== 'object') return undefined;
-    cursor = (cursor as Record<string, unknown>)[part];
-  }
-  return cursor;
-}
-
 function extractGenericText(raw: Record<string, unknown>, customPath?: string): string {
   if (customPath) {
-    const val = readByDotPath(raw, customPath);
+    const val = readSafeDotPath(raw, customPath);
     if (typeof val === 'string') return val;
   }
 
@@ -99,16 +88,19 @@ export class GenericHttpChatAdapter implements ChatProviderAdapter {
     const url = `${baseUrl}${endpointPath}`;
 
     const opts = config.providerOptions ?? {};
-    const authHeaderName =
+    const rawAuthHeaderName =
       typeof opts.authHeaderName === 'string' && opts.authHeaderName.trim()
         ? opts.authHeaderName.trim()
         : 'Authorization';
+    const authHeaderName = isAllowedOutboundHeaderName(rawAuthHeaderName)
+      ? rawAuthHeaderName
+      : 'Authorization';
     const authScheme =
       typeof opts.authScheme === 'string' ? opts.authScheme.trim() : 'Bearer';
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      ...(config.customHeaders ?? {}),
+      ...filterSafeCustomHeaders(config.customHeaders),
     };
 
     if (config.apiKey && authScheme.toLowerCase() !== 'none') {
@@ -118,18 +110,17 @@ export class GenericHttpChatAdapter implements ChatProviderAdapter {
           : `${authScheme} ${config.apiKey}`;
     }
 
-    const extraBody =
-      opts.extraBody && typeof opts.extraBody === 'object' && !Array.isArray(opts.extraBody)
-        ? (opts.extraBody as Record<string, unknown>)
-        : {};
+    const extraBody = sanitizePlainJsonRecord(opts.extraBody, {
+      reservedKeys: ['model', 'messages', 'stream'],
+    });
 
     const body: Record<string, unknown> = {
+      ...extraBody,
       model: config.model,
       messages: request.messages,
       max_tokens: request.maxOutputTokens ?? config.maxOutputTokens,
       temperature: request.temperature ?? config.temperature,
       stream,
-      ...extraBody,
     };
 
     const responseTextPath =

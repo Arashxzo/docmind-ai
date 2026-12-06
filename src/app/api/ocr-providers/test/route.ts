@@ -1,7 +1,6 @@
 import { NextResponse } from 'next/server';
 import { assertSameOriginMutation, toSafeApiErrorResponse } from '@/lib/auth/security';
 import { ensureUserWorkspace, requireServerSession } from '@/lib/auth/session';
-import { checkUserRateLimit } from '@/lib/chat/rateLimit';
 import { getBackendReadiness } from '@/lib/config/env';
 import {
   buildOcrProviderConfigForTest,
@@ -9,6 +8,8 @@ import {
   type UpsertPersonalOcrProviderInput,
 } from '@/lib/ocr/configResolver';
 import { getOcrProviderRegistry } from '@/lib/ocr/registry';
+import { BadRequestError, readBoundedJsonBody } from '@/lib/security/http';
+import { enforceRateLimit } from '@/lib/security/rateLimiter';
 
 export const dynamic = 'force-dynamic';
 
@@ -30,23 +31,11 @@ export async function POST(request: Request): Promise<NextResponse> {
 
   try {
     const session = await requireServerSession();
-    const rate = checkUserRateLimit({
-      key: `ocr_test:${session.user.id}`,
-      limit: 15,
-      windowMs: 60_000,
+    await enforceRateLimit({
+      request,
+      scope: 'provider_test',
+      userId: session.user.id,
     });
-    if (!rate.allowed) {
-      return NextResponse.json(
-        {
-          error: `Too many OCR diagnostic probes. Try again in ${rate.retryAfterSeconds}s.`,
-          code: 'RATE_LIMITED',
-        },
-        {
-          status: 429,
-          headers: { 'Retry-After': String(rate.retryAfterSeconds) },
-        },
-      );
-    }
 
     const workspace = await ensureUserWorkspace({
       userId: session.user.id,
@@ -54,9 +43,17 @@ export async function POST(request: Request): Promise<NextResponse> {
       avatarUrl: session.user.image,
     });
 
-    const body = (await request.json().catch(() => undefined)) as
-      | (Partial<UpsertPersonalOcrProviderInput> & { scope?: 'personal' | 'global' })
-      | undefined;
+    let body: (Partial<UpsertPersonalOcrProviderInput> & { scope?: 'personal' | 'global' }) | undefined;
+    try {
+      body = (await readBoundedJsonBody<Record<string, unknown>>(
+        request,
+        64 * 1024,
+      )) as Partial<UpsertPersonalOcrProviderInput> & { scope?: 'personal' | 'global' };
+    } catch (err) {
+      if (!(err instanceof BadRequestError && err.message === 'Request body must not be empty.')) {
+        throw err;
+      }
+    }
 
     const { config, persistDiagnosticsForPersonal } = await buildOcrProviderConfigForTest({
       userId: session.user.id,

@@ -82,6 +82,19 @@ export interface OcrLimitsConfig {
   defaultMaxRetries: number;
 }
 
+export interface RateLimitSettings {
+  enabled: boolean;
+  windowMs: number;
+  authLimit: number;
+  chatLimit: number;
+  uploadLimit: number;
+  ingestionLimit: number;
+  embeddingLimit: number;
+  ocrLimit: number;
+  providerTestLimit: number;
+  searchLimit: number;
+}
+
 export interface BackendReadiness {
   backendConfigured: boolean;
   databaseConfigured: boolean;
@@ -454,6 +467,29 @@ export function getOcrLimitsConfig(env: EnvSource = process.env): OcrLimitsConfi
     minNativePageChars: parseClampedInt('OCR_MIN_NATIVE_PAGE_CHARS', 25, 1, 500),
     defaultTimeoutMs: parseClampedInt('OCR_TIMEOUT', 45_000, 1_000, 180_000),
     defaultMaxRetries: parseClampedInt('OCR_MAX_RETRIES', 2, 0, 5),
+  };
+}
+
+export function getRateLimitConfig(env: EnvSource = process.env): RateLimitSettings {
+  const parseClampedInt = (key: string, fallback: number, min: number, max: number): number => {
+    const raw = readTrimmed(env, key);
+    if (!raw) return fallback;
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isFinite(parsed)) return fallback;
+    return Math.min(Math.max(parsed, min), max);
+  };
+
+  return {
+    enabled: parseBooleanFlag(readTrimmed(env, 'RATE_LIMIT_ENABLED'), true),
+    windowMs: parseClampedInt('RATE_LIMIT_WINDOW_MS', 60_000, 1_000, 3_600_000),
+    authLimit: parseClampedInt('RATE_LIMIT_AUTH_PER_WINDOW', 20, 1, 1_000),
+    chatLimit: parseClampedInt('RATE_LIMIT_CHAT_PER_WINDOW', 25, 1, 1_000),
+    uploadLimit: parseClampedInt('RATE_LIMIT_UPLOAD_PER_WINDOW', 20, 1, 1_000),
+    ingestionLimit: parseClampedInt('RATE_LIMIT_INGESTION_PER_WINDOW', 30, 1, 1_000),
+    embeddingLimit: parseClampedInt('RATE_LIMIT_EMBEDDING_PER_WINDOW', 25, 1, 1_000),
+    ocrLimit: parseClampedInt('RATE_LIMIT_OCR_PER_WINDOW', 20, 1, 1_000),
+    providerTestLimit: parseClampedInt('RATE_LIMIT_PROVIDER_TEST_PER_WINDOW', 15, 1, 1_000),
+    searchLimit: parseClampedInt('RATE_LIMIT_SEARCH_PER_WINDOW', 60, 1, 2_000),
   };
 }
 

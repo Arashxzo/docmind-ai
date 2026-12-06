@@ -8,6 +8,11 @@ import {
   type UpsertPersonalOcrProviderInput,
   upsertPersonalOcrProviderConfig,
 } from '@/lib/ocr/configResolver';
+import {
+  readBoundedJsonBody,
+  sanitizePlainJsonRecord,
+  stripNullBytes,
+} from '@/lib/security/http';
 
 export const dynamic = 'force-dynamic';
 
@@ -62,16 +67,10 @@ export async function PUT(request: Request): Promise<NextResponse> {
       avatarUrl: session.user.image,
     });
 
-    const body = (await request.json().catch(() => null)) as
-      | Partial<UpsertPersonalOcrProviderInput>
-      | null;
-
-    if (!body || typeof body !== 'object') {
-      return NextResponse.json(
-        { error: 'Invalid OCR provider configuration payload.', code: 'BAD_REQUEST' },
-        { status: 400 },
-      );
-    }
+    const body = (await readBoundedJsonBody<Record<string, unknown>>(
+      request,
+      64 * 1024,
+    )) as Partial<UpsertPersonalOcrProviderInput>;
 
     if (typeof body.providerId !== 'string' || typeof body.baseUrl !== 'string') {
       return NextResponse.json(
@@ -102,15 +101,19 @@ export async function PUT(request: Request): Promise<NextResponse> {
       userId: session.user.id,
       workspaceId: workspace.id,
       input: {
-        providerId: body.providerId,
-        displayName: typeof body.displayName === 'string' ? body.displayName : undefined,
-        baseUrl: body.baseUrl,
-        endpointPath: typeof body.endpointPath === 'string' ? body.endpointPath : undefined,
+        providerId: stripNullBytes(body.providerId),
+        displayName:
+          typeof body.displayName === 'string'
+            ? stripNullBytes(body.displayName).slice(0, 120)
+            : undefined,
+        baseUrl: stripNullBytes(body.baseUrl),
+        endpointPath:
+          typeof body.endpointPath === 'string' ? stripNullBytes(body.endpointPath) : undefined,
         apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
         clearApiKey: Boolean(body.clearApiKey),
         model:
           typeof body.model === 'string'
-            ? body.model
+            ? stripNullBytes(body.model)
             : body.model === null
               ? null
               : undefined,
@@ -121,7 +124,7 @@ export async function PUT(request: Request): Promise<NextResponse> {
           body.providerOptions &&
           typeof body.providerOptions === 'object' &&
           !Array.isArray(body.providerOptions)
-            ? body.providerOptions
+            ? sanitizePlainJsonRecord(body.providerOptions)
             : undefined,
         isEnabled: body.isEnabled !== undefined ? Boolean(body.isEnabled) : true,
       },

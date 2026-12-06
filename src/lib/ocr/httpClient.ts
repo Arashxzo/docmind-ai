@@ -1,5 +1,15 @@
 import { redactSecretsFromText } from '@/lib/security/encryption';
+import {
+  readBoundedResponseText,
+  ResponseTooLargeError,
+} from '@/lib/security/http';
+import {
+  assertResolvedPublicHostname,
+  SsrfValidationError,
+} from '@/lib/security/ssrf';
 import { type OcrFetchLike, OcrProviderError } from './types';
+
+const MAX_OCR_RESPONSE_BYTES = 16 * 1024 * 1024; // 16 MB
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -166,6 +176,10 @@ export async function postOcrRequest(params: {
       : timeoutController.signal;
 
     try {
+      if (!params.fetchImpl) {
+        await assertResolvedPublicHostname(params.url);
+      }
+
       const response = await fetchFn(params.url, {
         method: 'POST',
         headers: params.headers,
@@ -174,7 +188,7 @@ export async function postOcrRequest(params: {
         redirect: 'error',
       });
 
-      const rawText = await response.text();
+      const rawText = await readBoundedResponseText(response, MAX_OCR_RESPONSE_BYTES);
       let parsed: unknown = null;
       if (rawText.trim().length > 0) {
         try {
@@ -226,6 +240,24 @@ export async function postOcrRequest(params: {
 
       return parsed;
     } catch (err) {
+      if (err instanceof SsrfValidationError) {
+        throw new OcrProviderError({
+          code: 'INVALID_CONFIG',
+          providerId: params.providerId,
+          retryable: false,
+          message: err.message,
+        });
+      }
+
+      if (err instanceof ResponseTooLargeError) {
+        throw new OcrProviderError({
+          code: 'INVALID_RESPONSE',
+          providerId: params.providerId,
+          retryable: false,
+          message: err.message,
+        });
+      }
+
       if (err instanceof OcrProviderError) {
         lastError = err;
         if (err.retryable && attempt < maxRetries) {

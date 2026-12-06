@@ -1,5 +1,17 @@
 import { redactSecretsFromText } from '@/lib/security/encryption';
+import {
+  readBoundedResponseText,
+  ResponseTooLargeError,
+} from '@/lib/security/http';
+import {
+  assertResolvedPublicHostname,
+  SsrfValidationError,
+} from '@/lib/security/ssrf';
 import { type ChatFetchLike, ChatProviderError } from './types';
+
+const MAX_CHAT_RESPONSE_BYTES = 8 * 1024 * 1024; // 8 MB
+const MAX_CHAT_ERROR_BYTES = 2 * 1024 * 1024; // 2 MB
+const MAX_CHAT_SSE_BUFFER_BYTES = 4 * 1024 * 1024; // 4 MB
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -157,6 +169,10 @@ export async function postChatJson(params: {
       : timeoutController.signal;
 
     try {
+      if (!params.fetchImpl) {
+        await assertResolvedPublicHostname(params.url);
+      }
+
       const response = await fetchFn(params.url, {
         method: 'POST',
         headers: params.headers,
@@ -165,7 +181,7 @@ export async function postChatJson(params: {
         redirect: 'error',
       });
 
-      const rawText = await response.text();
+      const rawText = await readBoundedResponseText(response, MAX_CHAT_RESPONSE_BYTES);
       let parsed: unknown = null;
       if (rawText.trim().length > 0) {
         try {
@@ -212,6 +228,24 @@ export async function postChatJson(params: {
 
       return parsed;
     } catch (err) {
+      if (err instanceof SsrfValidationError) {
+        throw new ChatProviderError({
+          code: 'INVALID_CONFIG',
+          providerId: params.providerId,
+          retryable: false,
+          message: err.message,
+        });
+      }
+
+      if (err instanceof ResponseTooLargeError) {
+        throw new ChatProviderError({
+          code: 'INVALID_RESPONSE',
+          providerId: params.providerId,
+          retryable: false,
+          message: err.message,
+        });
+      }
+
       if (err instanceof ChatProviderError) {
         lastError = err;
         if (err.retryable && attempt < maxRetries) {
@@ -303,6 +337,10 @@ export async function* postChatSseStream(params: {
 
   let response: Response;
   try {
+    if (!params.fetchImpl) {
+      await assertResolvedPublicHostname(params.url);
+    }
+
     response = await fetchFn(params.url, {
       method: 'POST',
       headers: {
@@ -315,6 +353,14 @@ export async function* postChatSseStream(params: {
     });
   } catch (err) {
     clearTimeout(timer);
+    if (err instanceof SsrfValidationError) {
+      throw new ChatProviderError({
+        code: 'INVALID_CONFIG',
+        providerId: params.providerId,
+        retryable: false,
+        message: err.message,
+      });
+    }
     if (params.signal?.aborted) {
       throw new ChatProviderError({
         code: 'STREAM_INTERRUPTED',
@@ -340,7 +386,9 @@ export async function* postChatSseStream(params: {
   }
 
   if (!response.ok) {
-    const rawErrText = await response.text().catch(() => '');
+    const rawErrText = await readBoundedResponseText(response, MAX_CHAT_ERROR_BYTES).catch(
+      () => '',
+    );
     clearTimeout(timer);
     let parsedErr: unknown = null;
     if (rawErrText.trim()) {
@@ -362,7 +410,7 @@ export async function* postChatSseStream(params: {
   const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
   if (contentType.includes('application/json') && !contentType.includes('text/event-stream')) {
     try {
-      const rawText = await response.text();
+      const rawText = await readBoundedResponseText(response, MAX_CHAT_RESPONSE_BYTES);
       const parsed = JSON.parse(rawText) as unknown;
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         const record = parsed as Record<string, unknown>;
@@ -455,6 +503,13 @@ export async function* postChatSseStream(params: {
       const { value, done } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
+      if (buffer.length > MAX_CHAT_SSE_BUFFER_BYTES) {
+        throw new ChatProviderError({
+          code: 'INVALID_RESPONSE',
+          providerId: params.providerId,
+          message: 'Upstream chat SSE stream exceeded maximum event buffer size.',
+        });
+      }
 
       const parts = buffer.split(/\r?\n\r?\n/);
       buffer = parts.pop() ?? '';

@@ -1,7 +1,6 @@
 import { NextResponse } from 'next/server';
 import { assertSameOriginMutation, toSafeApiErrorResponse } from '@/lib/auth/security';
 import { requireServerSession } from '@/lib/auth/session';
-import { checkUserRateLimit } from '@/lib/chat/rateLimit';
 import { getBackendReadiness, getOcrLimitsConfig } from '@/lib/config/env';
 import { resolveEffectiveOcrConfig } from '@/lib/ocr/configResolver';
 import {
@@ -15,6 +14,14 @@ import {
 import { getOcrProviderRegistry } from '@/lib/ocr/registry';
 import { PostgresOcrPipelineRepository } from '@/lib/ocr/repository';
 import { getUserDocumentById } from '@/lib/repositories/postgresRepository';
+import {
+  assertSafeEntityId,
+  BadRequestError,
+  PayloadTooLargeError,
+  readBoundedJsonBody,
+  stripNullBytes,
+} from '@/lib/security/http';
+import { enforceRateLimit } from '@/lib/security/rateLimiter';
 
 export const dynamic = 'force-dynamic';
 
@@ -37,10 +44,11 @@ export async function GET(
   try {
     const session = await requireServerSession();
     const { id } = await context.params;
+    const safeId = assertSafeEntityId(id, 'document ID');
     const repo = new PostgresOcrPipelineRepository();
     const plan = await repo.getDocumentOcrPlan({
       userId: session.user.id,
-      documentId: id,
+      documentId: safeId,
       activeJobIds: getActiveOcrJobIds(),
     });
 
@@ -112,26 +120,15 @@ export async function POST(
 
   try {
     const session = await requireServerSession();
-    const rate = checkUserRateLimit({
-      key: `ocr_run:${session.user.id}`,
-      limit: 120,
-      windowMs: 60_000,
+    await enforceRateLimit({
+      request,
+      scope: 'ocr',
+      userId: session.user.id,
     });
-    if (!rate.allowed) {
-      return NextResponse.json(
-        {
-          error: `OCR rate limit reached. Try again in ${rate.retryAfterSeconds}s.`,
-          code: 'RATE_LIMITED',
-        },
-        {
-          status: 429,
-          headers: { 'Retry-After': String(rate.retryAfterSeconds) },
-        },
-      );
-    }
 
     const { id } = await context.params;
-    const found = await getUserDocumentById(session.user.id, id);
+    const safeId = assertSafeEntityId(id, 'document ID');
+    const found = await getUserDocumentById(session.user.id, safeId);
     if (!found) {
       return NextResponse.json(
         { error: 'Document not found.', code: 'NOT_FOUND' },
@@ -140,8 +137,17 @@ export async function POST(
     }
 
     const contentType = request.headers.get('content-type') || '';
+    const limits = getOcrLimitsConfig();
 
     if (contentType.includes('multipart/form-data')) {
+      const contentLengthHeader = request.headers.get('content-length');
+      if (contentLengthHeader) {
+        const declaredLength = Number.parseInt(contentLengthHeader, 10);
+        if (Number.isFinite(declaredLength) && declaredLength > limits.maxFileSizeBytes + 128 * 1024) {
+          throw new PayloadTooLargeError(limits.maxFileSizeBytes);
+        }
+      }
+
       const formData = await request.formData();
       const fileEntry = formData.get('file');
       const pageNumberRaw = formData.get('pageNumber');
@@ -156,14 +162,13 @@ export async function POST(
         );
       }
 
-      const limits = getOcrLimitsConfig();
       if (fileEntry.size <= 0 || fileEntry.size > limits.maxFileSizeBytes) {
         return NextResponse.json(
           {
             error: `Rendered page image size must be between 1 byte and ${Math.round(limits.maxFileSizeBytes / (1024 * 1024))} MB.`,
             code: 'INVALID_SIZE',
           },
-          { status: 400 },
+          { status: fileEntry.size > limits.maxFileSizeBytes ? 413 : 400 },
         );
       }
 
@@ -175,42 +180,53 @@ export async function POST(
         );
       }
 
-      const bytes = new Uint8Array(await fileEntry.arrayBuffer());
+      const buffer = await fileEntry.arrayBuffer();
+      if (buffer.byteLength > limits.maxFileSizeBytes) {
+        throw new PayloadTooLargeError(limits.maxFileSizeBytes);
+      }
+      const bytes = new Uint8Array(buffer);
       const result = await processSingleOcrPageSubmission({
         userId: session.user.id,
-        documentId: id,
+        documentId: safeId,
         pageNumber,
         imageBytes: bytes,
-        fileName: fileEntry.name || `page-${pageNumber}.png`,
+        fileName: stripNullBytes(fileEntry.name || `page-${pageNumber}.png`).slice(0, 200),
         languageHint:
-          typeof languageHintRaw === 'string' && languageHintRaw.trim()
-            ? languageHintRaw.trim()
+          typeof languageHintRaw === 'string' && stripNullBytes(languageHintRaw).trim()
+            ? stripNullBytes(languageHintRaw).trim().slice(0, 32)
             : undefined,
         retryFailedOnly: retryFailedOnlyRaw === 'true',
         finalizeIfComplete: finalizeIfCompleteRaw !== 'false',
       });
 
-      const refreshed = await getUserDocumentById(session.user.id, id);
+      const refreshed = await getUserDocumentById(session.user.id, safeId);
       return NextResponse.json({
         result,
         document: refreshed?.document ?? null,
       });
     }
 
-    const body = (await request.json().catch(() => ({}))) as {
+    let body: {
       mode?: 'auto' | 'finalize';
       retryFailedOnly?: boolean;
       languageHint?: string;
       cancelled?: boolean;
-    };
+    } = {};
+    try {
+      body = await readBoundedJsonBody(request, 32 * 1024);
+    } catch (err) {
+      if (!(err instanceof BadRequestError && err.message === 'Request body must not be empty.')) {
+        throw err;
+      }
+    }
 
     if (body?.mode === 'finalize') {
       const result = await finalizeOcrDocumentForUser({
         userId: session.user.id,
-        documentId: id,
+        documentId: safeId,
         cancelled: Boolean(body.cancelled),
       });
-      const refreshed = await getUserDocumentById(session.user.id, id);
+      const refreshed = await getUserDocumentById(session.user.id, safeId);
       return NextResponse.json({
         result,
         document: refreshed?.document ?? null,
@@ -220,15 +236,15 @@ export async function POST(
     const result = await runDocumentOcrJob({
       userId: session.user.id,
       workspaceId: found.document.workspaceId,
-      documentId: id,
+      documentId: safeId,
       retryFailedOnly: Boolean(body?.retryFailedOnly),
       languageHint:
-        typeof body?.languageHint === 'string' && body.languageHint.trim()
-          ? body.languageHint.trim()
+        typeof body?.languageHint === 'string' && stripNullBytes(body.languageHint).trim()
+          ? stripNullBytes(body.languageHint).trim().slice(0, 32)
           : undefined,
     });
 
-    const refreshed = await getUserDocumentById(session.user.id, id);
+    const refreshed = await getUserDocumentById(session.user.id, safeId);
     return NextResponse.json({
       result,
       document: refreshed?.document ?? null,
@@ -260,7 +276,8 @@ export async function DELETE(
   try {
     const session = await requireServerSession();
     const { id } = await context.params;
-    const found = await getUserDocumentById(session.user.id, id);
+    const safeId = assertSafeEntityId(id, 'document ID');
+    const found = await getUserDocumentById(session.user.id, safeId);
 
     if (!found) {
       return NextResponse.json(
@@ -271,16 +288,16 @@ export async function DELETE(
 
     const cancelled = await cancelDocumentOcrForUser({
       userId: session.user.id,
-      documentId: id,
+      documentId: safeId,
     });
 
     await finalizeOcrDocumentForUser({
       userId: session.user.id,
-      documentId: id,
+      documentId: safeId,
       cancelled: true,
     }).catch(() => undefined);
 
-    const refreshed = await getUserDocumentById(session.user.id, id);
+    const refreshed = await getUserDocumentById(session.user.id, safeId);
     return NextResponse.json({
       cancelled,
       document: refreshed?.document ?? null,

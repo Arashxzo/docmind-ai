@@ -10,6 +10,7 @@ import {
   user,
   workspaceSettings,
 } from '@/lib/db/schema';
+import { isValidSafeAvatarUrl, stripNullBytes } from '@/lib/security/http';
 import type {
   ChatMessage,
   Conversation,
@@ -184,19 +185,20 @@ export async function findDuplicateUserDocument(
     return mapDocumentRow(byHash[0]);
   }
 
-  const userDocs = await db
+  const normalizedName = candidate.fileName.trim().toLowerCase();
+  const sameNameSize = await db
     .select()
     .from(documents)
-    .where(eq(documents.ownerUserId, userId));
+    .where(
+      and(
+        eq(documents.ownerUserId, userId),
+        eq(documents.fileSizeBytes, candidate.fileSizeBytes),
+        sql`lower(trim(${documents.fileName})) = ${normalizedName}`,
+      ),
+    )
+    .limit(1);
 
-  const normalizedName = candidate.fileName.trim().toLowerCase();
-  const sameNameSize = userDocs.find(
-    (d) =>
-      d.fileName.trim().toLowerCase() === normalizedName &&
-      Number(d.fileSizeBytes) === candidate.fileSizeBytes,
-  );
-
-  return sameNameSize ? mapDocumentRow(sameNameSize) : null;
+  return sameNameSize.length > 0 ? mapDocumentRow(sameNameSize[0]) : null;
 }
 
 export async function createDocumentRecord(input: {
@@ -334,8 +336,10 @@ export async function saveDocumentIngestionForUser(params: {
         status: params.status,
         pageCount: params.pageCount,
         uploadProgress,
-        processingStageLabel: params.processingStageLabel ?? null,
-        summary: params.summary,
+        processingStageLabel: params.processingStageLabel
+          ? stripNullBytes(params.processingStageLabel)
+          : null,
+        summary: stripNullBytes(params.summary),
         hasExtractableText: params.hasExtractableText,
         requiresOcr: params.requiresOcr,
         ocrStatus: computedOcrStatus,
@@ -346,7 +350,7 @@ export async function saveDocumentIngestionForUser(params: {
         chunkCount: shouldPersistChunks ? params.chunks.length : 0,
         extractedCharCount: params.extractedCharCount,
         errorCode: params.errorCode ?? null,
-        errorMessage: params.errorMessage ?? null,
+        errorMessage: params.errorMessage ? stripNullBytes(params.errorMessage) : null,
         updatedAt: now,
       })
       .where(and(eq(documents.id, params.documentId), eq(documents.ownerUserId, params.userId)))
@@ -373,38 +377,44 @@ export async function saveDocumentIngestionForUser(params: {
 
       if (params.pages.length > 0) {
         await tx.insert(documentPages).values(
-          params.pages.map((page) => ({
-            id: `page_${params.documentId}_${page.pageNumber}`,
-            documentId: params.documentId,
-            ownerUserId: params.userId,
-            pageNumber: page.pageNumber,
-            heading: page.heading,
-            content: page.content,
-            charCount: page.charCount ?? page.content.length,
-            isEmpty: Boolean(page.isEmpty),
-            extractionSource: page.extractionSource ?? (page.isEmpty ? 'empty' : 'native'),
-            ocrStatus: page.ocrStatus ?? (page.isEmpty && params.requiresOcr ? 'pending' : 'not_required'),
-            ocrError: page.ocrError ?? null,
-            highlights: page.highlights ?? [],
-            createdAt: now,
-          })),
+          params.pages.map((page) => {
+            const cleanContent = stripNullBytes(page.content);
+            return {
+              id: `page_${params.documentId}_${page.pageNumber}`,
+              documentId: params.documentId,
+              ownerUserId: params.userId,
+              pageNumber: page.pageNumber,
+              heading: stripNullBytes(page.heading),
+              content: cleanContent,
+              charCount: page.charCount ?? cleanContent.length,
+              isEmpty: Boolean(page.isEmpty),
+              extractionSource: page.extractionSource ?? (page.isEmpty ? 'empty' : 'native'),
+              ocrStatus: page.ocrStatus ?? (page.isEmpty && params.requiresOcr ? 'pending' : 'not_required'),
+              ocrError: page.ocrError ? stripNullBytes(page.ocrError) : null,
+              highlights: page.highlights ?? [],
+              createdAt: now,
+            };
+          }),
         );
       }
 
       if (shouldPersistChunks && params.chunks.length > 0) {
         await tx.insert(documentChunks).values(
-          params.chunks.map((chunk) => ({
-            id: chunk.id,
-            documentId: params.documentId,
-            workspaceId: docRow.workspaceId,
-            ownerUserId: params.userId,
-            pageNumber: chunk.pageNumber,
-            chunkIndex: chunk.chunkIndex,
-            content: chunk.content,
-            charLength: chunk.charLength,
-            tokenEstimate: chunk.tokenEstimate,
-            createdAt: now,
-          })),
+          params.chunks.map((chunk) => {
+            const cleanChunk = stripNullBytes(chunk.content);
+            return {
+              id: chunk.id,
+              documentId: params.documentId,
+              workspaceId: docRow.workspaceId,
+              ownerUserId: params.userId,
+              pageNumber: chunk.pageNumber,
+              chunkIndex: chunk.chunkIndex,
+              content: cleanChunk,
+              charLength: chunk.charLength,
+              tokenEstimate: chunk.tokenEstimate,
+              createdAt: now,
+            };
+          }),
         );
       }
     }
@@ -434,13 +444,18 @@ export async function deleteDocumentCascadeForUser(
       .delete(documents)
       .where(and(eq(documents.id, documentId), eq(documents.ownerUserId, userId)));
 
-    // Clean up stale references in user's conversations
-    const userConvs = await tx
+    // Clean up stale references only in user conversations containing this documentId
+    const affectedConvs = await tx
       .select({ id: conversations.id, documentIds: conversations.documentIds })
       .from(conversations)
-      .where(eq(conversations.ownerUserId, userId));
+      .where(
+        and(
+          eq(conversations.ownerUserId, userId),
+          sql`${conversations.documentIds} @> ${JSON.stringify([documentId])}::jsonb`,
+        ),
+      );
 
-    for (const conv of userConvs) {
+    for (const conv of affectedConvs) {
       if (Array.isArray(conv.documentIds) && conv.documentIds.includes(documentId)) {
         await tx
           .update(conversations)
@@ -835,6 +850,36 @@ export async function appendConversationMessagesForUser(params: {
   });
 }
 
+const DEFAULT_AVATAR_URL = '/images/avatar_workspace_user.jpg';
+const ALLOWED_PREFERRED_MODELS = new Set<WorkspaceSettings['ai']['preferredModel']>([
+  'balanced',
+  'fast',
+  'reasoning',
+]);
+const ALLOWED_CITATION_STRICTNESS = new Set<WorkspaceSettings['ai']['citationStrictness']>([
+  'strict',
+  'balanced',
+]);
+const ALLOWED_THEMES = new Set<WorkspaceSettings['appearance']['theme']>([
+  'light',
+  'dark',
+]);
+const ALLOWED_SURFACE_TONES = new Set<WorkspaceSettings['appearance']['surfaceTone']>([
+  'graphite',
+  'charcoal',
+]);
+const ALLOWED_DENSITIES = new Set<WorkspaceSettings['appearance']['density']>([
+  'comfortable',
+  'compact',
+]);
+
+function resolveSafeAvatarUrl(candidate?: string | null): string {
+  if (typeof candidate === 'string' && isValidSafeAvatarUrl(candidate)) {
+    return candidate.trim();
+  }
+  return DEFAULT_AVATAR_URL;
+}
+
 export async function getUserSettingsRecord(params: {
   userId: string;
   workspaceId: string;
@@ -843,7 +888,7 @@ export async function getUserSettingsRecord(params: {
   avatarUrl?: string | null;
 }): Promise<WorkspaceSettings> {
   const db = getDb();
-  const rows = await db
+  let rows = await db
     .select()
     .from(workspaceSettings)
     .where(eq(workspaceSettings.userId, params.userId))
@@ -851,7 +896,8 @@ export async function getUserSettingsRecord(params: {
 
   if (rows.length === 0) {
     const now = new Date();
-    const [inserted] = await db
+    const safeAvatar = resolveSafeAvatarUrl(params.avatarUrl);
+    const inserted = await db
       .insert(workspaceSettings)
       .values({
         id: `set_${params.userId}`,
@@ -859,33 +905,21 @@ export async function getUserSettingsRecord(params: {
         workspaceId: params.workspaceId,
         role: 'Workspace Owner',
         organization: 'Personal Workspace',
-        avatarUrl: params.avatarUrl || '/images/avatar_workspace_user.jpg',
+        avatarUrl: safeAvatar,
         updatedAt: now,
       })
+      .onConflictDoNothing()
       .returning();
 
-    return {
-      profile: {
-        id: params.userId,
-        fullName: params.userName,
-        email: params.userEmail,
-        role: inserted.role,
-        organization: inserted.organization,
-        avatarUrl: inserted.avatarUrl,
-      },
-      ai: {
-        preferredModel: inserted.preferredModel,
-        citationStrictness: inserted.citationStrictness,
-        maxContextChunks: inserted.maxContextChunks,
-        includePagePreviews: inserted.includePagePreviews,
-        streamResponses: inserted.streamResponses,
-      },
-      appearance: {
-        theme: inserted.theme,
-        surfaceTone: inserted.surfaceTone,
-        density: inserted.density,
-      },
-    };
+    if (inserted.length > 0) {
+      rows = inserted;
+    } else {
+      rows = await db
+        .select()
+        .from(workspaceSettings)
+        .where(eq(workspaceSettings.userId, params.userId))
+        .limit(1);
+    }
   }
 
   const row = rows[0];
@@ -894,21 +928,21 @@ export async function getUserSettingsRecord(params: {
       id: params.userId,
       fullName: params.userName,
       email: params.userEmail,
-      role: row.role,
-      organization: row.organization,
-      avatarUrl: row.avatarUrl,
+      role: row?.role ?? 'Workspace Owner',
+      organization: row?.organization ?? 'Personal Workspace',
+      avatarUrl: resolveSafeAvatarUrl(row?.avatarUrl ?? params.avatarUrl),
     },
     ai: {
-      preferredModel: row.preferredModel,
-      citationStrictness: row.citationStrictness,
-      maxContextChunks: row.maxContextChunks,
-      includePagePreviews: row.includePagePreviews,
-      streamResponses: row.streamResponses,
+      preferredModel: row?.preferredModel ?? 'balanced',
+      citationStrictness: row?.citationStrictness ?? 'strict',
+      maxContextChunks: row?.maxContextChunks ?? 8,
+      includePagePreviews: row?.includePagePreviews ?? true,
+      streamResponses: row?.streamResponses ?? true,
     },
     appearance: {
-      theme: row.theme,
-      surfaceTone: row.surfaceTone,
-      density: row.density,
+      theme: row?.theme ?? 'light',
+      surfaceTone: row?.surfaceTone ?? 'graphite',
+      density: row?.density ?? 'comfortable',
     },
   };
 }
@@ -922,11 +956,34 @@ export async function upsertUserSettingsRecord(params: {
   const now = new Date();
   const { next } = params;
 
-  const trimmedName = next.profile.fullName.trim();
-  if (trimmedName) {
+  const cleanFullName = stripNullBytes(next.profile.fullName).trim().slice(0, 120);
+  const cleanRole = stripNullBytes(next.profile.role).trim().slice(0, 80) || 'Workspace Owner';
+  const cleanOrganization =
+    stripNullBytes(next.profile.organization).trim().slice(0, 120) || 'Personal Workspace';
+  const safeAvatarUrl = resolveSafeAvatarUrl(next.profile.avatarUrl);
+
+  const preferredModel = ALLOWED_PREFERRED_MODELS.has(next.ai.preferredModel)
+    ? next.ai.preferredModel
+    : 'balanced';
+  const citationStrictness = ALLOWED_CITATION_STRICTNESS.has(next.ai.citationStrictness)
+    ? next.ai.citationStrictness
+    : 'strict';
+  const maxContextChunks = Math.min(Math.max(Math.trunc(Number(next.ai.maxContextChunks) || 8), 1), 32);
+  const includePagePreviews = Boolean(next.ai.includePagePreviews);
+  const streamResponses = Boolean(next.ai.streamResponses);
+
+  const theme = ALLOWED_THEMES.has(next.appearance.theme) ? next.appearance.theme : 'light';
+  const surfaceTone = ALLOWED_SURFACE_TONES.has(next.appearance.surfaceTone)
+    ? next.appearance.surfaceTone
+    : 'graphite';
+  const density = ALLOWED_DENSITIES.has(next.appearance.density)
+    ? next.appearance.density
+    : 'comfortable';
+
+  if (cleanFullName) {
     await db
       .update(user)
-      .set({ name: trimmedName, updatedAt: now })
+      .set({ name: cleanFullName, updatedAt: now })
       .where(eq(user.id, params.userId));
   }
 
@@ -936,36 +993,56 @@ export async function upsertUserSettingsRecord(params: {
       id: `set_${params.userId}`,
       userId: params.userId,
       workspaceId: params.workspaceId,
-      role: next.profile.role.trim() || 'Workspace Owner',
-      organization: next.profile.organization.trim() || 'Personal Workspace',
-      avatarUrl: next.profile.avatarUrl || '/images/avatar_workspace_user.jpg',
-      preferredModel: next.ai.preferredModel,
-      citationStrictness: next.ai.citationStrictness,
-      maxContextChunks: Math.min(Math.max(Number(next.ai.maxContextChunks) || 8, 1), 32),
-      includePagePreviews: Boolean(next.ai.includePagePreviews),
-      streamResponses: Boolean(next.ai.streamResponses),
-      theme: next.appearance.theme,
-      surfaceTone: next.appearance.surfaceTone,
-      density: next.appearance.density,
+      role: cleanRole,
+      organization: cleanOrganization,
+      avatarUrl: safeAvatarUrl,
+      preferredModel,
+      citationStrictness,
+      maxContextChunks,
+      includePagePreviews,
+      streamResponses,
+      theme,
+      surfaceTone,
+      density,
       updatedAt: now,
     })
     .onConflictDoUpdate({
       target: workspaceSettings.userId,
       set: {
-        role: next.profile.role.trim() || 'Workspace Owner',
-        organization: next.profile.organization.trim() || 'Personal Workspace',
-        avatarUrl: next.profile.avatarUrl || '/images/avatar_workspace_user.jpg',
-        preferredModel: next.ai.preferredModel,
-        citationStrictness: next.ai.citationStrictness,
-        maxContextChunks: Math.min(Math.max(Number(next.ai.maxContextChunks) || 8, 1), 32),
-        includePagePreviews: Boolean(next.ai.includePagePreviews),
-        streamResponses: Boolean(next.ai.streamResponses),
-        theme: next.appearance.theme,
-        surfaceTone: next.appearance.surfaceTone,
-        density: next.appearance.density,
+        role: cleanRole,
+        organization: cleanOrganization,
+        avatarUrl: safeAvatarUrl,
+        preferredModel,
+        citationStrictness,
+        maxContextChunks,
+        includePagePreviews,
+        streamResponses,
+        theme,
+        surfaceTone,
+        density,
         updatedAt: now,
       },
     });
 
-  return next;
+  return {
+    profile: {
+      ...next.profile,
+      fullName: cleanFullName || next.profile.fullName,
+      role: cleanRole,
+      organization: cleanOrganization,
+      avatarUrl: safeAvatarUrl,
+    },
+    ai: {
+      preferredModel,
+      citationStrictness,
+      maxContextChunks,
+      includePagePreviews,
+      streamResponses,
+    },
+    appearance: {
+      theme,
+      surfaceTone,
+      density,
+    },
+  };
 }

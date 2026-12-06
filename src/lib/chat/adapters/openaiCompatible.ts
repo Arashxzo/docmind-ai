@@ -1,3 +1,7 @@
+import {
+  filterSafeCustomHeaders,
+  sanitizePlainJsonRecord,
+} from '@/lib/security/http';
 import { postChatJson, postChatSseStream } from '../httpClient';
 import {
   type ChatAdapterRuntimeOptions,
@@ -123,26 +127,23 @@ export class OpenAiCompatibleChatAdapter implements ChatProviderAdapter {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${config.apiKey ?? ''}`,
-      ...(config.customHeaders ?? {}),
+      ...filterSafeCustomHeaders(config.customHeaders),
     };
 
-    const extraBody =
-      config.providerOptions?.extraBody &&
-      typeof config.providerOptions.extraBody === 'object' &&
-      !Array.isArray(config.providerOptions.extraBody)
-        ? (config.providerOptions.extraBody as Record<string, unknown>)
-        : undefined;
+    const extraBody = sanitizePlainJsonRecord(config.providerOptions?.extraBody, {
+      reservedKeys: ['model', 'messages', 'stream'],
+    });
 
     const maxTokens = request.maxOutputTokens ?? config.maxOutputTokens;
     const temperature = request.temperature ?? config.temperature;
 
     const body: Record<string, unknown> = {
+      ...extraBody,
       model: config.model,
       messages: request.messages,
       max_tokens: maxTokens,
       temperature,
       stream,
-      ...(extraBody ?? {}),
     };
 
     return {

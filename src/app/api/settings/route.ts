@@ -6,9 +6,13 @@ import {
   getUserSettingsRecord,
   upsertUserSettingsRecord,
 } from '@/lib/repositories/postgresRepository';
+import { readBoundedJsonBody } from '@/lib/security/http';
+import { enforceRateLimit } from '@/lib/security/rateLimiter';
 import type { WorkspaceSettings } from '@/types';
 
 export const dynamic = 'force-dynamic';
+
+const MAX_SETTINGS_BODY_BYTES = 64 * 1024;
 
 export async function GET(): Promise<NextResponse> {
   const readiness = getBackendReadiness();
@@ -39,7 +43,10 @@ export async function GET(): Promise<NextResponse> {
       avatarUrl: session.user.image,
     });
 
-    return NextResponse.json({ settings });
+    return NextResponse.json(
+      { settings },
+      { headers: { 'Cache-Control': 'private, no-store' } },
+    );
   } catch (err) {
     return toSafeApiErrorResponse(err, 'Failed to fetch user settings.');
   }
@@ -63,17 +70,24 @@ export async function PUT(request: Request): Promise<NextResponse> {
 
   try {
     const session = await requireServerSession();
+    await enforceRateLimit({
+      request,
+      scope: 'search',
+      userId: session.user.id,
+      limitOverride: 60,
+    });
+
     const workspace = await ensureUserWorkspace({
       userId: session.user.id,
       userName: session.user.name,
       avatarUrl: session.user.image,
     });
 
-    const body = (await request.json().catch(() => null)) as {
+    const body = await readBoundedJsonBody<{
       settings?: WorkspaceSettings;
-    } | null;
+    }>(request, MAX_SETTINGS_BODY_BYTES);
 
-    if (!body?.settings) {
+    if (!body?.settings || typeof body.settings !== 'object') {
       return NextResponse.json(
         { error: 'settings payload is required.', code: 'BAD_REQUEST' },
         { status: 400 },

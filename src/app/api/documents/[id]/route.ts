@@ -6,6 +6,7 @@ import {
   deleteDocumentCascadeForUser,
   getUserDocumentById,
 } from '@/lib/repositories/postgresRepository';
+import { assertSafeEntityId } from '@/lib/security/http';
 import { getObjectStorage } from '@/lib/storage';
 
 export const dynamic = 'force-dynamic';
@@ -29,7 +30,8 @@ export async function GET(
   try {
     const session = await requireServerSession();
     const { id } = await context.params;
-    const found = await getUserDocumentById(session.user.id, id);
+    const safeId = assertSafeEntityId(id, 'document ID');
+    const found = await getUserDocumentById(session.user.id, safeId);
 
     if (!found) {
       return NextResponse.json(
@@ -66,7 +68,8 @@ export async function DELETE(
   try {
     const session = await requireServerSession();
     const { id } = await context.params;
-    const deleted = await deleteDocumentCascadeForUser(session.user.id, id);
+    const safeId = assertSafeEntityId(id, 'document ID');
+    const deleted = await deleteDocumentCascadeForUser(session.user.id, safeId);
 
     if (!deleted.deleted) {
       return NextResponse.json(
@@ -80,7 +83,7 @@ export async function DELETE(
       await storage.deleteObject(deleted.storageKey);
     }
 
-    return NextResponse.json({ deleted: true, id });
+    return NextResponse.json({ deleted: true, id: safeId });
   } catch (err) {
     return toSafeApiErrorResponse(err, 'Failed to delete document.');
   }

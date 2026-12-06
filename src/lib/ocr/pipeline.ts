@@ -261,7 +261,8 @@ export async function runDocumentOcrJob(params: {
 
     const readObject =
       deps.readStorageObject ??
-      ((key: string) => getObjectStorage().getObjectBuffer(key));
+      ((key: string) =>
+        getObjectStorage().getObjectBuffer(key, { maxBytes: limits.maxFileSizeBytes }));
 
     // Path A: Direct PDF call (e.g. Mistral OCR supporting full multi-page PDF directly)
     if (!isImageDoc && supportsPdfDirect && !params.renderedPageImages) {
@@ -551,6 +552,14 @@ export async function processSingleOcrPageSubmission(params: {
     });
   }
 
+  if (params.imageBytes.byteLength > limits.maxFileSizeBytes) {
+    throw new OcrProviderError({
+      code: 'INVALID_CONFIG',
+      providerId: 'ocr',
+      message: `Rendered page image exceeds maximum allowed size (${Math.round(limits.maxFileSizeBytes / (1024 * 1024))} MB).`,
+    });
+  }
+
   const detectedMime = detectDocumentMagicMimeType(params.imageBytes);
   if (detectedMime !== 'image/png' && detectedMime !== 'image/jpeg') {
     throw new OcrProviderError({
@@ -560,81 +569,7 @@ export async function processSingleOcrPageSubmission(params: {
     });
   }
 
-  const plan = await repo.getDocumentOcrPlan({
-    userId: params.userId,
-    documentId: params.documentId,
-    retryFailedOnly: params.retryFailedOnly,
-    activeJobIds: new Set(activeMap.keys()),
-  });
-
-  if (!plan) {
-    throw new OcrProviderError({
-      code: 'INVALID_CONFIG',
-      providerId: 'ocr',
-      message: 'Document not found or access denied.',
-    });
-  }
-
-  if (plan.document.pageCount > maxPages) {
-    throw new OcrProviderError({
-      code: 'PAGE_LIMIT_EXCEEDED',
-      providerId: 'ocr',
-      message: `Document has ${plan.document.pageCount} pages, exceeding the configured OCR limit of ${maxPages} pages.`,
-    });
-  }
-
-  if (
-    !Number.isInteger(params.pageNumber) ||
-    params.pageNumber < 1 ||
-    params.pageNumber > Math.max(1, plan.document.pageCount)
-  ) {
-    throw new OcrProviderError({
-      code: 'INVALID_CONFIG',
-      providerId: 'ocr',
-      message: `Invalid page number ${params.pageNumber}.`,
-    });
-  }
-
-  const pageRow = plan.pages.find((p) => p.pageNumber === params.pageNumber);
-  if (
-    pageRow &&
-    (pageRow.ocrStatus === 'not_required' || pageRow.ocrStatus === 'completed')
-  ) {
-    const remainingTargets = plan.pendingPageNumbers.length + plan.failedPageNumbers.length;
-    return {
-      documentId: params.documentId,
-      pageNumber: params.pageNumber,
-      pageOcrStatus: 'completed',
-      skippedAlreadyDone: true,
-      extractedCharCount: pageRow.charCount,
-      completedOcrPages: plan.completedPageNumbers.length,
-      failedOcrPages: plan.failedPageNumbers.length,
-      pendingOcrPages: plan.pendingPageNumbers.length,
-      totalTargetPages:
-        plan.completedPageNumbers.length + remainingTargets,
-      finalized: false,
-    };
-  }
-
-  if (plan.job?.cancelRequested) {
-    throw new OcrProviderError({
-      code: 'OCR_CANCELLED',
-      providerId: plan.job.providerId || 'ocr',
-      message: 'OCR processing was cancelled by the user.',
-    });
-  }
-
-  const resolved = await resolveConfig(params.userId, plan.document.workspaceId);
-  const adapter = registry.get(resolved.config.providerId);
-  adapter.validateConfig(resolved.config, {
-    allowPrivateUrlsForTest: deps.runtimeOptions?.allowPrivateUrlsForTest,
-  });
-
-  const knownSecrets = [
-    resolved.config.apiKey ?? '',
-    ...Object.values(resolved.config.customHeaders ?? {}),
-  ];
-
+  // Acquire in-memory lock before async DB/config lookups so concurrent page submissions cannot race.
   const controller = new AbortController();
   activeMap.set(params.documentId, controller);
 
@@ -642,17 +577,92 @@ export async function processSingleOcrPageSubmission(params: {
     ? AbortSignal.any([deps.runtimeOptions.signal, controller.signal])
     : controller.signal;
 
-  const targetPageList = Array.from(
-    new Set([
-      ...plan.targetPageNumbers,
-      ...plan.completedPageNumbers,
-      params.pageNumber,
-    ]),
-  ).sort((a, b) => a - b);
-
-  const startedAt = plan.job?.startedAt ? new Date(plan.job.startedAt) : new Date();
-
   try {
+    const plan = await repo.getDocumentOcrPlan({
+      userId: params.userId,
+      documentId: params.documentId,
+      retryFailedOnly: params.retryFailedOnly,
+      activeJobIds: new Set(activeMap.keys()),
+    });
+
+    if (!plan) {
+      throw new OcrProviderError({
+        code: 'INVALID_CONFIG',
+        providerId: 'ocr',
+        message: 'Document not found or access denied.',
+      });
+    }
+
+    if (plan.document.pageCount > maxPages) {
+      throw new OcrProviderError({
+        code: 'PAGE_LIMIT_EXCEEDED',
+        providerId: 'ocr',
+        message: `Document has ${plan.document.pageCount} pages, exceeding the configured OCR limit of ${maxPages} pages.`,
+      });
+    }
+
+    if (
+      !Number.isInteger(params.pageNumber) ||
+      params.pageNumber < 1 ||
+      params.pageNumber > Math.max(1, plan.document.pageCount)
+    ) {
+      throw new OcrProviderError({
+        code: 'INVALID_CONFIG',
+        providerId: 'ocr',
+        message: `Invalid page number ${params.pageNumber}.`,
+      });
+    }
+
+    const pageRow = plan.pages.find((p) => p.pageNumber === params.pageNumber);
+    if (
+      pageRow &&
+      (pageRow.ocrStatus === 'not_required' || pageRow.ocrStatus === 'completed')
+    ) {
+      const remainingTargets = plan.pendingPageNumbers.length + plan.failedPageNumbers.length;
+      return {
+        documentId: params.documentId,
+        pageNumber: params.pageNumber,
+        pageOcrStatus: 'completed',
+        skippedAlreadyDone: true,
+        extractedCharCount: pageRow.charCount,
+        completedOcrPages: plan.completedPageNumbers.length,
+        failedOcrPages: plan.failedPageNumbers.length,
+        pendingOcrPages: plan.pendingPageNumbers.length,
+        totalTargetPages:
+          plan.completedPageNumbers.length + remainingTargets,
+        finalized: false,
+      };
+    }
+
+    if (plan.job?.cancelRequested) {
+      throw new OcrProviderError({
+        code: 'OCR_CANCELLED',
+        providerId: plan.job.providerId || 'ocr',
+        message: 'OCR processing was cancelled by the user.',
+      });
+    }
+
+    const resolved = await resolveConfig(params.userId, plan.document.workspaceId);
+    const adapter = registry.get(resolved.config.providerId);
+    adapter.validateConfig(resolved.config, {
+      allowPrivateUrlsForTest: deps.runtimeOptions?.allowPrivateUrlsForTest,
+    });
+
+    const knownSecrets = [
+      resolved.config.apiKey ?? '',
+      ...Object.values(resolved.config.customHeaders ?? {}),
+    ];
+
+    const targetPageList = Array.from(
+      new Set([
+        ...plan.targetPageNumbers,
+        ...plan.completedPageNumbers,
+        params.pageNumber,
+      ]),
+    ).sort((a, b) => a - b);
+
+    const startedAt = plan.job?.startedAt ? new Date(plan.job.startedAt) : new Date();
+
     await repo.upsertJobState({
       documentId: params.documentId,
       workspaceId: plan.document.workspaceId,

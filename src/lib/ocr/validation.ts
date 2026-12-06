@@ -4,6 +4,10 @@ import {
   validateOnlineBaseUrl,
 } from '@/lib/embeddings/fingerprint';
 import { EmbeddingProviderError } from '@/lib/embeddings/types';
+import {
+  filterSafeCustomHeaders,
+  isAllowedOutboundHeaderName,
+} from '@/lib/security/http';
 import { type OcrProviderConfig, OcrProviderError } from './types';
 
 const FORBIDDEN_LOCAL_OCR_IDS = new Set([
@@ -163,13 +167,16 @@ export function buildOcrRequestUrl(baseUrl: string, endpointPath: string): strin
 export function buildOcrAuthHeaders(config: OcrProviderConfig): Record<string, string> {
   const headers: Record<string, string> = {};
   const opts = config.providerOptions ?? {};
-  const authHeaderName =
+  const rawAuthHeader =
     typeof opts.authHeaderName === 'string' && opts.authHeaderName.trim().length > 0
       ? opts.authHeaderName.trim()
       : 'Authorization';
+  const authHeaderName = isAllowedOutboundHeaderName(rawAuthHeader)
+    ? rawAuthHeader
+    : 'Authorization';
   const authScheme =
     typeof opts.authScheme === 'string' && opts.authScheme.trim().length > 0
-      ? opts.authScheme.trim()
+      ? opts.authScheme.trim().replace(/[\r\n\0]+/g, '')
       : 'Bearer';
 
   if (config.apiKey && config.apiKey.trim().length > 0 && authScheme.toLowerCase() !== 'none') {
@@ -179,10 +186,9 @@ export function buildOcrAuthHeaders(config: OcrProviderConfig): Record<string, s
         : `${authScheme} ${config.apiKey.trim()}`;
   }
 
-  if (config.customHeaders) {
-    for (const [k, v] of Object.entries(config.customHeaders)) {
-      headers[k] = v;
-    }
+  const safeCustom = filterSafeCustomHeaders(config.customHeaders);
+  for (const [k, v] of Object.entries(safeCustom)) {
+    headers[k] = v;
   }
 
   return headers;

@@ -3,6 +3,7 @@ import { getBackendReadiness } from '@/lib/config/env';
 import { toSafeApiErrorResponse } from '@/lib/auth/security';
 import { requireServerSession } from '@/lib/auth/session';
 import { getDocumentChunksForUser } from '@/lib/repositories/postgresRepository';
+import { assertSafeEntityId } from '@/lib/security/http';
 
 export const dynamic = 'force-dynamic';
 
@@ -25,7 +26,8 @@ export async function GET(
   try {
     const session = await requireServerSession();
     const { id } = await context.params;
-    const chunks = await getDocumentChunksForUser(session.user.id, id);
+    const safeId = assertSafeEntityId(id, 'document ID');
+    const chunks = await getDocumentChunksForUser(session.user.id, safeId);
 
     if (chunks === null) {
       return NextResponse.json(

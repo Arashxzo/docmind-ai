@@ -7,30 +7,18 @@ import {
   CredentialEncryptionError,
   redactSecretsFromText,
 } from '@/lib/security/encryption';
+import {
+  BadRequestError,
+  PayloadTooLargeError,
+} from '@/lib/security/http';
+import { logSecurityEvent } from '@/lib/security/logger';
+import {
+  buildRateLimitHeaders,
+  RateLimitError,
+} from '@/lib/security/rateLimiter';
 import { ObjectStorageError } from '@/lib/storage/s3Adapter';
 
-export function assertSameOriginMutation(request: Request): NextResponse | null {
-  const method = request.method.toUpperCase();
-  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
-    return null;
-  }
-
-  const originHeader = request.headers.get('origin');
-  if (!originHeader) {
-    // Same-origin non-browser requests (e.g. curl/tests without Origin) remain authenticated via session cookies
-    return null;
-  }
-
-  let originHost: string;
-  try {
-    originHost = new URL(originHeader).host.toLowerCase();
-  } catch {
-    return NextResponse.json(
-      { error: 'Invalid request Origin header.', code: 'FORBIDDEN_ORIGIN' },
-      { status: 403 },
-    );
-  }
-
+function getAllowedRequestHosts(request: Request): Set<string> {
   const allowedHosts = new Set<string>();
   const forwardedHost = request.headers.get('x-forwarded-host');
   const host = request.headers.get('host');
@@ -47,10 +35,93 @@ export function assertSameOriginMutation(request: Request): NextResponse | null 
       }
     }
   }
+  return allowedHosts;
+}
 
-  if (!allowedHosts.has(originHost)) {
+export function assertSameOriginMutation(request: Request): NextResponse | null {
+  const method = request.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return null;
+  }
+
+  const secFetchSite = request.headers.get('sec-fetch-site')?.trim().toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    logSecurityEvent('warn', 'csrf_cross_site_fetch_metadata_rejected', {
+      method,
+      secFetchSite,
+    });
     return NextResponse.json(
-      { error: 'Cross-origin state-changing request rejected.', code: 'FORBIDDEN_ORIGIN' },
+      { error: 'Cross-site state-changing request rejected.', code: 'FORBIDDEN_ORIGIN' },
+      { status: 403 },
+    );
+  }
+
+  const allowedHosts = getAllowedRequestHosts(request);
+  const originHeader = request.headers.get('origin');
+  const refererHeader = request.headers.get('referer');
+
+  if (originHeader) {
+    let originHost: string;
+    try {
+      originHost = new URL(originHeader).host.toLowerCase();
+    } catch {
+      return NextResponse.json(
+        { error: 'Invalid request Origin header.', code: 'FORBIDDEN_ORIGIN' },
+        { status: 403 },
+      );
+    }
+
+    if (!allowedHosts.has(originHost)) {
+      logSecurityEvent('warn', 'csrf_origin_mismatch_rejected', {
+        method,
+        originHost,
+      });
+      return NextResponse.json(
+        { error: 'Cross-origin state-changing request rejected.', code: 'FORBIDDEN_ORIGIN' },
+        { status: 403 },
+      );
+    }
+    return null;
+  }
+
+  if (refererHeader) {
+    let refererHost: string;
+    try {
+      refererHost = new URL(refererHeader).host.toLowerCase();
+    } catch {
+      return NextResponse.json(
+        { error: 'Invalid request Referer header.', code: 'FORBIDDEN_ORIGIN' },
+        { status: 403 },
+      );
+    }
+
+    if (!allowedHosts.has(refererHost)) {
+      logSecurityEvent('warn', 'csrf_referer_mismatch_rejected', {
+        method,
+        refererHost,
+      });
+      return NextResponse.json(
+        { error: 'Cross-origin Referer rejected.', code: 'FORBIDDEN_ORIGIN' },
+        { status: 403 },
+      );
+    }
+    return null;
+  }
+
+  // Cookie-authenticated browser mutations that strip both Origin and Referer
+  // (e.g. via Referrer-Policy: no-referrer or sandboxed cross-site forms) must be blocked
+  // unless Sec-Fetch-Site proves same-origin execution.
+  const hasCookieHeader = Boolean(request.headers.get('cookie')?.trim());
+  if (hasCookieHeader && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+    logSecurityEvent('warn', 'csrf_missing_origin_with_cookie_rejected', {
+      method,
+      secFetchSite: secFetchSite ?? 'missing',
+    });
+    return NextResponse.json(
+      {
+        error: 'Origin or Referer header is required for authenticated state-changing requests.',
+        code: 'FORBIDDEN_ORIGIN',
+      },
       { status: 403 },
     );
   }
@@ -77,6 +148,34 @@ export function toSafeApiErrorResponse(
     return NextResponse.json(
       { error: err.message, code: 'UNAUTHORIZED' },
       { status: 401 },
+    );
+  }
+
+  if (err instanceof RateLimitError) {
+    return NextResponse.json(
+      {
+        error: err.message,
+        code: err.code,
+        retryAfterSeconds: err.retryAfterSeconds,
+      },
+      {
+        status: 429,
+        headers: buildRateLimitHeaders(err),
+      },
+    );
+  }
+
+  if (err instanceof PayloadTooLargeError) {
+    return NextResponse.json(
+      { error: err.message, code: err.code },
+      { status: 413 },
+    );
+  }
+
+  if (err instanceof BadRequestError) {
+    return NextResponse.json(
+      { error: err.message, code: err.code },
+      { status: 400 },
     );
   }
 
@@ -182,15 +281,14 @@ export function toSafeApiErrorResponse(
             ? 400
             : 502;
     return NextResponse.json(
-      { error: err.message, code: err.code },
+      { error: redactSecretsFromText(err.message), code: err.code },
       { status },
     );
   }
 
-  console.error(
-    '[DocMind API Error]',
-    redactSecretsFromText(err instanceof Error ? err.message : 'Unknown error'),
-  );
+  logSecurityEvent('error', 'unhandled_api_error', {
+    errorMessage: err instanceof Error ? err.message : 'Unknown error',
+  });
   return NextResponse.json(
     { error: fallbackMessage, code: 'INTERNAL_ERROR' },
     { status: 500 },

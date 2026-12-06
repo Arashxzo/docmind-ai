@@ -1,8 +1,14 @@
 import { NextResponse } from 'next/server';
-import { getBackendReadiness } from '@/lib/config/env';
+import { getBackendReadiness, getOcrLimitsConfig } from '@/lib/config/env';
 import { assertSameOriginMutation, toSafeApiErrorResponse } from '@/lib/auth/security';
 import { ensureUserWorkspace, requireServerSession } from '@/lib/auth/session';
-import { DEFAULT_MAX_PDF_SIZE_BYTES, validatePdfFileMetadata } from '@/lib/pdf/validation';
+import { validateSupportedDocumentMetadata } from '@/lib/pdf/validation';
+import {
+  assertSafeEntityId,
+  readBoundedJsonBody,
+  stripNullBytes,
+} from '@/lib/security/http';
+import { enforceRateLimit } from '@/lib/security/rateLimiter';
 import { buildDocumentObjectKey, getObjectStorage } from '@/lib/storage';
 
 export const dynamic = 'force-dynamic';
@@ -26,69 +32,82 @@ export async function POST(request: Request): Promise<NextResponse> {
 
   try {
     const session = await requireServerSession();
+    await enforceRateLimit({
+      request,
+      scope: 'upload',
+      userId: session.user.id,
+    });
+
     const workspace = await ensureUserWorkspace({
       userId: session.user.id,
       userName: session.user.name,
       avatarUrl: session.user.image,
     });
 
-    const body = (await request.json().catch(() => null)) as {
-      fileName?: string;
-      contentType?: string;
-      fileSizeBytes?: number;
-      documentId?: string;
-    } | null;
+    const body = await readBoundedJsonBody<{
+      fileName?: unknown;
+      contentType?: unknown;
+      fileSizeBytes?: unknown;
+      documentId?: unknown;
+    }>(request, 32 * 1024);
 
-    if (!body || typeof body.fileName !== 'string' || typeof body.fileSizeBytes !== 'number') {
+    if (typeof body.fileName !== 'string' || typeof body.fileSizeBytes !== 'number') {
       return NextResponse.json(
         { error: 'fileName and fileSizeBytes are required.', code: 'BAD_REQUEST' },
         { status: 400 },
       );
     }
 
-    const validation = validatePdfFileMetadata(
+    const cleanFileName = stripNullBytes(body.fileName).slice(0, 240);
+    const limits = getOcrLimitsConfig();
+    const validation = validateSupportedDocumentMetadata(
       {
-        name: body.fileName,
-        type: body.contentType ?? 'application/pdf',
+        name: cleanFileName,
+        type: typeof body.contentType === 'string' ? body.contentType : 'application/pdf',
         size: body.fileSizeBytes,
       },
-      DEFAULT_MAX_PDF_SIZE_BYTES,
+      limits.maxFileSizeBytes,
     );
 
     if (!validation.valid) {
       return NextResponse.json(
-        { error: validation.reason ?? 'Invalid PDF metadata.', code: validation.code },
-        { status: 400 },
+        { error: validation.reason ?? 'Invalid document metadata.', code: validation.code },
+        { status: validation.code === 'FILE_TOO_LARGE' ? 413 : 400 },
       );
     }
 
+    const mimeType = validation.detectedMimeType ?? 'application/pdf';
     const documentId =
-      typeof body.documentId === 'string' && /^[a-zA-Z0-9_-]{8,80}$/.test(body.documentId.trim())
-        ? body.documentId.trim()
+      typeof body.documentId === 'string' && body.documentId.trim().length > 0
+        ? assertSafeEntityId(body.documentId.trim(), 'document ID')
         : `doc_${crypto.randomUUID()}`;
 
     const key = buildDocumentObjectKey({
       userId: session.user.id,
       workspaceId: workspace.id,
       documentId,
-      fileName: body.fileName,
+      fileName: cleanFileName,
+      mimeType,
     });
 
     const storage = getObjectStorage();
     const presigned = await storage.getPresignedUploadUrl({
       key,
-      contentType: 'application/pdf',
+      contentType: mimeType,
       expiresInSeconds: 300,
     });
 
-    return NextResponse.json({
-      documentId,
-      workspaceId: workspace.id,
-      uploadUrl: presigned.url,
-      expiresInSeconds: presigned.expiresInSeconds,
-      bucket: presigned.bucket,
-      storageKey: presigned.key,
-    });
+    return NextResponse.json(
+      {
+        documentId,
+        workspaceId: workspace.id,
+        uploadUrl: presigned.url,
+        expiresInSeconds: presigned.expiresInSeconds,
+        bucket: presigned.bucket,
+        storageKey: presigned.key,
+      },
+      { headers: { 'Cache-Control': 'private, no-store' } },
+    );
   } catch (err) {
     return toSafeApiErrorResponse(err, 'Failed to generate presigned upload URL.');
   }

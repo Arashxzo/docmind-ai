@@ -12,6 +12,7 @@ import {
   buildImageDocumentSummary,
 } from '@/lib/pdf/normalize';
 import { redactSecretsFromText } from '@/lib/security/encryption';
+import { stripNullBytes } from '@/lib/security/http';
 import type {
   DocumentOcrStatus,
   DocumentPageExtractionSource,
@@ -233,12 +234,18 @@ export class PostgresOcrPipelineRepository implements OcrPipelineRepository {
 
     let job = jobRows[0] ? mapJobRow(jobRows[0]) : null;
 
-    // Reconcile orphaned 'processing' jobs across server restarts
+    const STALE_OCR_JOB_MS = 15 * 60_000;
+    const isActiveInMemory = Boolean(params.activeJobIds?.has(params.documentId));
+    const isStaleJob =
+      Boolean(job?.updatedAt) &&
+      Date.now() - new Date(job!.updatedAt).getTime() > STALE_OCR_JOB_MS;
+
+    // Reconcile orphaned or timed-out 'processing' jobs across server restarts
     if (
       job &&
       (job.status === 'processing' || job.status === 'queued') &&
-      params.activeJobIds &&
-      !params.activeJobIds.has(params.documentId)
+      !isActiveInMemory &&
+      (params.activeJobIds !== undefined || isStaleJob)
     ) {
       const hasCompleted = pages.some((p) => p.ocrStatus === 'completed');
       const reconciledStatus: OcrJobStatus = hasCompleted ? 'partial' : 'failed';
@@ -420,7 +427,8 @@ export class PostgresOcrPipelineRepository implements OcrPipelineRepository {
         )
         .limit(1);
 
-      const trimmed = params.content.trim();
+      const cleanContent = stripNullBytes(params.content);
+      const trimmed = cleanContent.trim();
       const heading =
         existingPage[0]?.heading || `Page ${params.pageNumber} · ${params.documentTitle}`;
 
@@ -430,11 +438,11 @@ export class PostgresOcrPipelineRepository implements OcrPipelineRepository {
           .set({
             content:
               params.ocrStatus === 'completed'
-                ? params.content
+                ? cleanContent
                 : existingPage[0].content,
             charCount:
               params.ocrStatus === 'completed'
-                ? params.content.length
+                ? cleanContent.length
                 : existingPage[0].charCount,
             isEmpty:
               params.ocrStatus === 'completed'
@@ -455,8 +463,8 @@ export class PostgresOcrPipelineRepository implements OcrPipelineRepository {
           ownerUserId: params.userId,
           pageNumber: params.pageNumber,
           heading,
-          content: params.ocrStatus === 'completed' ? params.content : '',
-          charCount: params.ocrStatus === 'completed' ? params.content.length : 0,
+          content: params.ocrStatus === 'completed' ? cleanContent : '',
+          charCount: params.ocrStatus === 'completed' ? cleanContent.length : 0,
           isEmpty: params.ocrStatus === 'completed' ? trimmed.length === 0 : true,
           extractionSource:
             params.ocrStatus === 'completed' ? params.extractionSource : 'empty',

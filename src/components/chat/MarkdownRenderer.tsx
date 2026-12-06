@@ -13,7 +13,9 @@ interface MarkdownRendererProps {
 
 function isSafeHref(raw: string): boolean {
   const trimmed = raw.trim();
-  if (trimmed.startsWith('/')) return true;
+  if (trimmed.startsWith('/')) {
+    return !trimmed.startsWith('//') && !trimmed.startsWith('/\\');
+  }
   try {
     const parsed = new URL(trimmed);
     return parsed.protocol === 'https:' || parsed.protocol === 'http:';
@@ -104,8 +106,8 @@ function renderInlineSegments(
           tokens.push(
             <Link
               key={key}
-              href={`/documents/${citation.documentId}?page=${citation.pageNumber}${
-                citation.highlightId ? `&highlight=${citation.highlightId}` : ''
+              href={`/documents/${encodeURIComponent(citation.documentId)}?page=${citation.pageNumber}${
+                citation.highlightId ? `&highlight=${encodeURIComponent(citation.highlightId)}` : ''
               }`}
               title={`${citation.documentName} · Page ${citation.pageNumber}`}
               className="mx-0.5 inline-flex items-center rounded border border-amber-700/30 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-mono-tabular font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-500/20 transition-colors align-baseline"

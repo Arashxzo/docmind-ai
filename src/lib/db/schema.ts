@@ -211,6 +211,7 @@ export const documents = pgTable(
     index('documents_workspace_idx').on(table.workspaceId),
     index('documents_owner_status_idx').on(table.ownerUserId, table.status),
     index('documents_owner_hash_idx').on(table.ownerUserId, table.contentHash),
+    index('documents_owner_size_idx').on(table.ownerUserId, table.fileSizeBytes),
   ],
 );
 
@@ -614,6 +615,18 @@ export const documentOcrJobs = pgTable(
   ],
 );
 
+export const rateLimits = pgTable(
+  'rate_limits',
+  {
+    bucketKey: text('bucket_key').primaryKey(),
+    windowStart: timestamp('window_start', { withTimezone: true }).notNull(),
+    hitCount: integer('hit_count').notNull().default(1),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('rate_limits_expires_idx').on(table.expiresAt)],
+);
+
 export const schema = {
   user,
   session,
@@ -633,4 +646,5 @@ export const schema = {
   chatProviders,
   ocrProviders,
   documentOcrJobs,
+  rateLimits,
 };
