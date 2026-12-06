@@ -15,6 +15,8 @@ export function ChatIndexView() {
   const router = useRouter();
   const { conversations, createConversation, deleteConversation } = useWorkspace();
   const [search, setSearch] = useState('');
+  const [deletingConversationId, setDeletingConversationId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const filtered = useMemo(
     () => filterConversations(conversations, search),
@@ -42,6 +44,12 @@ export function ChatIndexView() {
           </button>
         }
       />
+
+      {deleteError && (
+        <p role="alert" className="rounded-md border border-red-600/25 bg-red-500/10 px-4 py-2.5 text-xs text-red-800 dark:text-red-200">
+          {deleteError}
+        </p>
+      )}
 
       <div className="relative max-w-md">
         <Search
@@ -123,9 +131,24 @@ export function ChatIndexView() {
                 </Link>
                 <button
                   type="button"
-                  onClick={() => deleteConversation(conv.id)}
+                  disabled={deletingConversationId !== null}
+                  onClick={async () => {
+                    setDeletingConversationId(conv.id);
+                    setDeleteError(null);
+                    try {
+                      await deleteConversation(conv.id);
+                    } catch (error) {
+                      setDeleteError(
+                        error instanceof Error
+                          ? error.message
+                          : 'Failed to delete conversation. Please retry.',
+                      );
+                    } finally {
+                      setDeletingConversationId(null);
+                    }
+                  }}
                   aria-label={`Delete conversation ${conv.title}`}
-                  className="min-h-[44px] min-w-[44px] sm:min-h-[32px] sm:min-w-[32px] inline-flex items-center justify-center rounded-md text-zinc-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-500/10 transition-colors cursor-pointer"
+                  className="min-h-[44px] min-w-[44px] sm:min-h-[32px] sm:min-w-[32px] inline-flex items-center justify-center rounded-md text-zinc-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-500/10 transition-colors cursor-pointer disabled:cursor-wait disabled:opacity-50"
                 >
                   <Trash2 className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
                 </button>

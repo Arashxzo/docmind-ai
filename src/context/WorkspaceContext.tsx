@@ -115,7 +115,7 @@ interface WorkspaceContextValue {
   getDocumentBlob: (id: string) => Promise<Blob | null>;
   getDocumentChunks: (id: string) => Promise<PdfChunk[]>;
   createConversation: (documentIds?: string[], title?: string) => Conversation;
-  deleteConversation: (id: string) => void;
+  deleteConversation: (id: string) => Promise<void>;
   updateConversationDocuments: (conversationId: string, documentIds: string[]) => void;
   sendMessage: (
     conversationId: string,
@@ -904,18 +904,27 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
-  const deleteConversation = useCallback((id: string) => {
-    setConversations((prev) => prev.filter((c) => c.id !== id));
-
+  const deleteConversation = useCallback(async (id: string) => {
     if (backendModeRef.current) {
-      void (async () => {
-        const pending = pendingConvCreatesRef.current.get(id);
-        if (pending) await pending;
-        await fetch(`/api/conversations/${encodeURIComponent(id)}`, {
-          method: 'DELETE',
-        }).catch(() => undefined);
-      })();
+      const pending = pendingConvCreatesRef.current.get(id);
+      if (pending) await pending;
+
+      const response = await fetch(`/api/conversations/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      if (!response.ok && response.status !== 404) {
+        const payload = (await response.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        throw new Error(payload?.error || 'Failed to delete conversation. Please retry.');
+      }
+    } else {
+      const remaining = conversationsRef.current.filter((conversation) => conversation.id !== id);
+      await convRepo.saveAll('ws_default', remaining);
+      conversationsRef.current = remaining;
     }
+
+    setConversations((prev) => prev.filter((conversation) => conversation.id !== id));
   }, []);
 
   const updateConversationDocuments = useCallback(

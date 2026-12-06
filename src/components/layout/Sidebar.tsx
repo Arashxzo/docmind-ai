@@ -27,6 +27,8 @@ interface SidebarProps {
 export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
   const pathname = usePathname();
   const router = useRouter();
+  const [deletingConversation, setDeletingConversation] = React.useState(false);
+  const [deleteConversationError, setDeleteConversationError] = React.useState<string | null>(null);
   const {
     conversations,
     settings,
@@ -163,6 +165,11 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
         </div>
 
         <div className="flex-1 overflow-y-auto px-2.5 pb-3 space-y-0.5">
+          {deleteConversationError && (
+            <p role="alert" className="px-2 py-2 text-xs text-red-700 dark:text-red-300">
+              {deleteConversationError}
+            </p>
+          )}
           {conversations.length === 0 ? (
             <p className="px-2 py-3 text-xs text-zinc-500 dark:text-zinc-500 leading-relaxed">
               No threads yet. Start a chat to scope questions against your PDFs.
@@ -194,15 +201,28 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
                   </Link>
                   <button
                     type="button"
-                    onClick={(e) => {
+                    disabled={deletingConversation}
+                    onClick={async (e) => {
                       e.stopPropagation();
-                      deleteConversation(conv.id);
-                      if (pathname === convHref) {
-                        router.push('/chat');
+                      setDeletingConversation(true);
+                      setDeleteConversationError(null);
+                      try {
+                        await deleteConversation(conv.id);
+                        if (pathname === convHref) {
+                          router.push('/chat');
+                        }
+                      } catch (error) {
+                        setDeleteConversationError(
+                          error instanceof Error
+                            ? error.message
+                            : 'Failed to delete conversation. Please retry.',
+                        );
+                      } finally {
+                        setDeletingConversation(false);
                       }
                     }}
                     aria-label={`Delete conversation ${conv.title}`}
-                    className="opacity-100 lg:opacity-0 lg:group-hover:opacity-100 focus:opacity-100 mr-1 inline-flex min-h-[44px] min-w-[44px] lg:min-h-[32px] lg:min-w-[32px] items-center justify-center rounded text-zinc-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-500/10 transition-opacity shrink-0 cursor-pointer"
+                    className="opacity-100 lg:opacity-0 lg:group-hover:opacity-100 focus:opacity-100 disabled:opacity-50 mr-1 inline-flex min-h-[44px] min-w-[44px] lg:min-h-[32px] lg:min-w-[32px] items-center justify-center rounded text-zinc-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-500/10 transition-opacity shrink-0 cursor-pointer disabled:cursor-wait"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
