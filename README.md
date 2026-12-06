@@ -42,23 +42,26 @@ In the authenticated backend mode, the browser extracts native PDF text and send
 
 ## Screenshots
 
-Screenshots below show the local authenticated workspace. The demo account currently has no uploaded documents or conversations.
+Desktop-width captures from the local authenticated workspace. The demo account currently has no uploaded documents or conversations; select an image to open it at full size.
 
-### Overview
-
-![DocMind AI overview dashboard](public/screenshots/overview.png)
-
-### Documents and semantic search
-
-![Document library and semantic search](public/screenshots/documents.png)
-
-### Research conversations
-
-![Research conversations](public/screenshots/conversations.png)
-
-### Account and workspace settings
-
-![Account and workspace settings](public/screenshots/settings.png)
+<table>
+  <tr>
+    <th>Overview</th>
+    <th>Documents and semantic search</th>
+  </tr>
+  <tr>
+    <td><a href="public/screenshots/overview.png"><img src="public/screenshots/overview.png" alt="DocMind AI overview dashboard" width="480"></a></td>
+    <td><a href="public/screenshots/documents.png"><img src="public/screenshots/documents.png" alt="Document library and semantic search" width="480"></a></td>
+  </tr>
+  <tr>
+    <th>Research conversations</th>
+    <th>Account and workspace settings</th>
+  </tr>
+  <tr>
+    <td><a href="public/screenshots/conversations.png"><img src="public/screenshots/conversations.png" alt="Research conversations" width="480"></a></td>
+    <td><a href="public/screenshots/settings.png"><img src="public/screenshots/settings.png" alt="Account and workspace settings" width="480"></a></td>
+  </tr>
+</table>
 
 ## Requirements
 
