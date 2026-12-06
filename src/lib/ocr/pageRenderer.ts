@@ -31,7 +31,6 @@ function createAbortError(): Error {
  * and immediately releases canvas and PDF.js page resources to keep memory usage bounded.
  */
 export async function renderSinglePdfPageToImage(
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   pdfDocument: any,
   pageNumber: number,
   options: RenderPdfPagesOptions = {},

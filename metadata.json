@@ -2,5 +2,5 @@
   "name": "DocMind AI",
   "description": "AI-powered document intelligence platform for organizing PDF libraries, inspecting source passages, and preparing grounded conversations.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": []
 }
