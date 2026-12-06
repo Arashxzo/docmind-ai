@@ -250,4 +250,90 @@ test('getGlobalChatEnvConfig, isChatPersonalProvidersAllowed, and getBackendRead
   assert.equal(readiness.chatPersonalProvidersAllowed, false);
 });
 
+test('getGlobalOcrEnvConfig, isOcrPersonalProvidersAllowed, getOcrLimitsConfig, and getBackendReadiness validate Phase 8 OCR_* env vars', async () => {
+  const {
+    getGlobalOcrEnvConfig,
+    getOcrLimitsConfig,
+    isOcrPersonalProvidersAllowed,
+    getBackendReadiness: readReadiness,
+  } = await import('./env');
 
+  assert.equal(getGlobalOcrEnvConfig({}), null);
+  assert.equal(isOcrPersonalProvidersAllowed({}), true);
+  assert.equal(isOcrPersonalProvidersAllowed({ OCR_ALLOW_PERSONAL_PROVIDERS: 'false' }), false);
+
+  const defaultLimits = getOcrLimitsConfig({});
+  assert.equal(defaultLimits.maxFileSizeBytes, 25 * 1024 * 1024);
+  assert.equal(defaultLimits.maxPagesPerDocument, 100);
+  assert.equal(defaultLimits.minNativePageChars, 25);
+
+  const customLimits = getOcrLimitsConfig({
+    OCR_MAX_FILE_SIZE_BYTES: String(10 * 1024 * 1024),
+    OCR_MAX_PAGES: '40',
+    OCR_MIN_NATIVE_PAGE_CHARS: '50',
+  });
+  assert.equal(customLimits.maxFileSizeBytes, 10 * 1024 * 1024);
+  assert.equal(customLimits.maxPagesPerDocument, 40);
+  assert.equal(customLimits.minNativePageChars, 50);
+
+  assert.throws(
+    () =>
+      getGlobalOcrEnvConfig({
+        OCR_PROVIDER: 'http',
+        OCR_BASE_URL: 'https://api.mistral.ai/v1',
+      }),
+    EnvironmentConfigurationError,
+  );
+
+  assert.throws(
+    () =>
+      getGlobalOcrEnvConfig({
+        OCR_PROVIDER: 'http',
+        OCR_BASE_URL: 'https://api.mistral.ai/v1',
+        OCR_API_KEY: 'ocr-secret-123',
+        OCR_CUSTOM_HEADERS: '{invalid',
+      }),
+    EnvironmentConfigurationError,
+  );
+
+  const mistralOcr = getGlobalOcrEnvConfig({
+    OCR_PROVIDER: 'http',
+    OCR_DISPLAY_NAME: 'Mistral OCR',
+    OCR_BASE_URL: 'https://api.mistral.ai/v1/',
+    OCR_ENDPOINT_PATH: '/ocr',
+    OCR_API_KEY: 'mistral-ocr-secret',
+    OCR_MODEL: 'mistral-ocr-latest',
+    OCR_TIMEOUT: '60000',
+    OCR_MAX_RETRIES: '3',
+    OCR_CUSTOM_HEADERS: '{"X-Tenant":"research"}',
+    OCR_PROVIDER_OPTIONS: '{"requestFormat":"mistral_ocr","supportsPdfInput":true}',
+  });
+
+  assert.ok(mistralOcr);
+  assert.equal(mistralOcr.providerId, 'http');
+  assert.equal(mistralOcr.baseUrl, 'https://api.mistral.ai/v1');
+  assert.equal(mistralOcr.endpointPath, '/ocr');
+  assert.equal(mistralOcr.model, 'mistral-ocr-latest');
+  assert.equal(mistralOcr.timeoutMs, 60_000);
+  assert.equal(mistralOcr.maxRetries, 3);
+  assert.deepEqual(mistralOcr.customHeaders, { 'X-Tenant': 'research' });
+  assert.deepEqual(mistralOcr.providerOptions, {
+    requestFormat: 'mistral_ocr',
+    supportsPdfInput: true,
+  });
+
+  const readiness = readReadiness({
+    DATABASE_URL: 'postgresql://docmind:pw@localhost:5432/docmind',
+    BETTER_AUTH_SECRET: '0123456789abcdef0123456789abcdef',
+    S3_BUCKET: 'docmind-pdfs',
+    S3_ACCESS_KEY_ID: 'key',
+    S3_SECRET_ACCESS_KEY: 'secret',
+    OCR_PROVIDER: 'http',
+    OCR_BASE_URL: 'https://api.mistral.ai/v1',
+    OCR_API_KEY: 'mistral-ocr-secret',
+    OCR_ALLOW_PERSONAL_PROVIDERS: 'false',
+  });
+
+  assert.equal(readiness.ocrConfigured, true);
+  assert.equal(readiness.ocrPersonalProvidersAllowed, false);
+});

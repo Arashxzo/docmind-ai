@@ -1,4 +1,9 @@
-import type { DocumentPageSection } from '../../types';
+import type {
+  DocumentOcrStatus,
+  DocumentPageExtractionSource,
+  DocumentPageSection,
+  PageOcrStatus,
+} from '../../types';
 
 export interface PdfTextItemLike {
   str?: string;
@@ -209,6 +214,26 @@ export interface TextLayerAssessment {
   nonEmptyPageCount: number;
 }
 
+export interface DocumentOcrPageAnalysis {
+  hasExtractableText: boolean;
+  requiresOcr: boolean;
+  ocrRequiredPages: number[];
+  nativePages: number[];
+  totalChars: number;
+  nonEmptyPageCount: number;
+  pages: DocumentPageSection[];
+}
+
+export const DEFAULT_MIN_NATIVE_PAGE_CHARS = 25;
+
+export function countMeaningfulTextChars(raw: string): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  // Support Latin, accented European, Cyrillic, Arabic/Persian, CJK, and digits
+  const lettersAndDigits = trimmed.replace(/[^\p{L}\p{N}]/gu, '');
+  return lettersAndDigits.length;
+}
+
 /**
  * Determines whether a PDF has usable text content or appears to be a scanned/image-only
  * document requiring OCR. Never guesses or fabricates text.
@@ -223,10 +248,10 @@ export function assessDocumentTextLayer(
   for (const page of pages) {
     const trimmed = page.content.trim();
     totalChars += trimmed.length;
-    const alphaNum = trimmed.replace(/[^a-zA-Z0-9\u00C0-\u024F]/g, '');
-    if (alphaNum.length > 0) {
+    const count = countMeaningfulTextChars(trimmed);
+    if (count > 0) {
       nonEmptyPageCount += 1;
-      meaningfulChars += alphaNum.length;
+      meaningfulChars += count;
     }
   }
 
@@ -239,30 +264,127 @@ export function assessDocumentTextLayer(
   };
 }
 
+/**
+ * Performs per-page detection to distinguish native PDF pages from scanned/image-only pages.
+ * Preserves native text pages untouched (`ocrStatus: 'not_required'`) and flags only pages below
+ * `minNativePageChars` for OCR (`ocrStatus: 'pending'`).
+ */
+export function analyzeDocumentPagesForOcr(
+  pages: DocumentPageSection[],
+  minNativePageChars = DEFAULT_MIN_NATIVE_PAGE_CHARS,
+): DocumentOcrPageAnalysis {
+  const threshold = Math.max(1, Math.trunc(minNativePageChars));
+  const ocrRequiredPages: number[] = [];
+  const nativePages: number[] = [];
+  let totalChars = 0;
+  let nonEmptyPageCount = 0;
+
+  const enrichedPages: DocumentPageSection[] = pages.map((page) => {
+    const trimmed = page.content.trim();
+    totalChars += trimmed.length;
+    const meaningfulCount = countMeaningfulTextChars(trimmed);
+    const hasNativeText = meaningfulCount >= threshold;
+
+    if (meaningfulCount > 0) {
+      nonEmptyPageCount += 1;
+    }
+
+    let extractionSource: DocumentPageExtractionSource;
+    let ocrStatus: PageOcrStatus;
+
+    if (page.extractionSource === 'ocr' && page.ocrStatus === 'completed') {
+      extractionSource = 'ocr';
+      ocrStatus = 'completed';
+    } else if (hasNativeText) {
+      extractionSource = 'native';
+      ocrStatus = 'not_required';
+      nativePages.push(page.pageNumber);
+    } else {
+      extractionSource = 'empty';
+      ocrStatus = 'pending';
+      ocrRequiredPages.push(page.pageNumber);
+    }
+
+    return {
+      ...page,
+      charCount: page.content.length,
+      isEmpty: trimmed.length === 0,
+      extractionSource,
+      ocrStatus,
+    };
+  });
+
+  return {
+    hasExtractableText: nativePages.length > 0 || enrichedPages.some((p) => p.extractionSource === 'ocr' && !p.isEmpty),
+    requiresOcr: ocrRequiredPages.length > 0,
+    ocrRequiredPages,
+    nativePages,
+    totalChars,
+    nonEmptyPageCount,
+    pages: enrichedPages,
+  };
+}
+
 export function buildDocumentSummaryFromPages(
   pages: DocumentPageSection[],
   requiresOcr: boolean,
   pageCount: number,
+  ocrRequiredPages?: number[],
 ): string {
-  if (requiresOcr) {
-    return `No extractable text layer detected across ${pageCount} ${
-      pageCount === 1 ? 'page' : 'pages'
-    }. This PDF appears to be scanned or image-only and requires OCR.`;
+  const firstContentPage = pages.find((p) => p.content.trim().length > 0);
+
+  if (requiresOcr && !firstContentPage) {
+    const targetCount = ocrRequiredPages?.length ?? pageCount;
+    return `No extractable text layer detected across ${targetCount} ${
+      targetCount === 1 ? 'page' : 'pages'
+    }; requires OCR to extract searchable text.`;
   }
 
-  const firstContentPage = pages.find((p) => p.content.trim().length > 0);
   if (!firstContentPage) {
     return `Processed ${pageCount} ${pageCount === 1 ? 'page' : 'pages'} with no extractable text.`;
   }
 
   const flattened = firstContentPage.content.replace(/\s+/g, ' ').trim();
   const maxLen = 240;
-  if (flattened.length <= maxLen) {
-    return flattened;
+  const excerpt =
+    flattened.length <= maxLen
+      ? flattened
+      : (() => {
+          const slice = flattened.slice(0, maxLen);
+          const lastSpace = slice.lastIndexOf(' ');
+          const cutoff = lastSpace > 140 ? lastSpace : maxLen;
+          return `${slice.slice(0, cutoff).trim()}…`;
+        })();
+
+  if (requiresOcr && ocrRequiredPages && ocrRequiredPages.length > 0) {
+    return `${excerpt} (${ocrRequiredPages.length} ${
+      ocrRequiredPages.length === 1 ? 'page requires' : 'pages require'
+    } OCR)`;
   }
 
-  const slice = flattened.slice(0, maxLen);
-  const lastSpace = slice.lastIndexOf(' ');
-  const cutoff = lastSpace > 140 ? lastSpace : maxLen;
-  return `${slice.slice(0, cutoff).trim()}…`;
+  return excerpt;
 }
+
+export function buildImageDocumentSummary(
+  extractedText: string,
+  ocrStatus: DocumentOcrStatus,
+  fileName: string,
+): string {
+  const trimmed = extractedText.replace(/\s+/g, ' ').trim();
+  if (trimmed.length > 0) {
+    if (trimmed.length <= 240) return trimmed;
+    const slice = trimmed.slice(0, 240);
+    const lastSpace = slice.lastIndexOf(' ');
+    const cutoff = lastSpace > 140 ? lastSpace : 240;
+    return `${slice.slice(0, cutoff).trim()}…`;
+  }
+
+  if (ocrStatus === 'required' || ocrStatus === 'processing') {
+    return `Image document "${fileName}" queued for cloud OCR text extraction.`;
+  }
+  if (ocrStatus === 'failed' || ocrStatus === 'partial') {
+    return `OCR text extraction did not complete for image "${fileName}". Retry OCR in the viewer.`;
+  }
+  return `Image document "${fileName}" processed via OCR with no readable text detected.`;
+}
+

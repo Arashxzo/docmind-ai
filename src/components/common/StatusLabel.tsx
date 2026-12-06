@@ -27,10 +27,35 @@ const STATUS_META: Record<
     textClass: 'text-amber-700 dark:text-amber-400',
     icon: 'spin',
   },
+  ocr_required: {
+    label: 'OCR Required',
+    textClass: 'text-amber-700 dark:text-amber-400',
+    icon: 'error',
+  },
+  ocr_processing: {
+    label: 'Running OCR',
+    textClass: 'text-amber-700 dark:text-amber-400',
+    icon: 'spin',
+  },
+  ocr_completed: {
+    label: 'OCR Done',
+    textClass: 'text-emerald-700 dark:text-emerald-400',
+    icon: 'check',
+  },
+  indexing: {
+    label: 'Indexing',
+    textClass: 'text-amber-700 dark:text-amber-400',
+    icon: 'spin',
+  },
   saving: {
     label: 'Saving',
     textClass: 'text-zinc-700 dark:text-zinc-300',
     icon: 'spin',
+  },
+  ocr_failed: {
+    label: 'OCR Failed',
+    textClass: 'text-red-700 dark:text-red-400',
+    icon: 'error',
   },
   failed: {
     label: 'Failed',

@@ -7,6 +7,7 @@ export interface SourceCitation {
   pageNumber: number;
   excerpt: string;
   highlightId?: string;
+  extractionSource?: 'native' | 'ocr';
 }
 
 export interface ChatMessage {

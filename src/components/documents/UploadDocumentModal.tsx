@@ -7,7 +7,7 @@ import { formatFileSize } from '@/lib/format';
 import { formatLimitMb } from '@/lib/pdf/validation';
 import { StatusLabel } from '@/components/common/StatusLabel';
 import { buttonClasses, SELECT_CONTROL_CLASS } from '@/components/ui/primitives';
-import { isProcessingStatus } from '@/types';
+import { isFailedStatus, isProcessingStatus } from '@/types';
 
 const CATEGORIES = ['Financial', 'Legal', 'Technical', 'Research', 'Operations'];
 
@@ -17,7 +17,9 @@ export function UploadDocumentModal() {
     closeUploadModal,
     uploadPdfFiles,
     documents,
+    backendMode,
     maxUploadSizeBytes,
+    maxOcrPages,
   } = useWorkspace();
   const [selectedCategory, setSelectedCategory] = useState<string>('Research');
   const [isDragging, setIsDragging] = useState(false);
@@ -55,7 +57,11 @@ export function UploadDocumentModal() {
   if (!isUploadModalOpen) return null;
 
   const activeQueue = documents
-    .filter((d) => !d.isSeedFixture && (isProcessingStatus(d.status) || d.status === 'failed'))
+    .filter(
+      (d) =>
+        !d.isSeedFixture &&
+        (isProcessingStatus(d.status) || isFailedStatus(d.status) || d.status === 'ocr_required'),
+    )
     .slice(0, 4);
 
   const handleFiles = async (fileList: FileList | null) => {
@@ -88,10 +94,10 @@ export function UploadDocumentModal() {
               id="upload-modal-title"
               className="font-display text-base font-semibold text-zinc-900 dark:text-zinc-100"
             >
-              Upload PDF Documents
+              Upload Documents
             </h2>
             <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-              Validate, extract page text, and save PDFs locally in IndexedDB.
+              Validate PDFs and images, extract native text, and prepare OCR for scanned pages.
             </p>
           </div>
           <button
@@ -149,9 +155,9 @@ export function UploadDocumentModal() {
             <input
               ref={fileInputRef}
               type="file"
-              accept=".pdf,application/pdf"
+              accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"
               multiple
-              aria-label="Select PDF files"
+              aria-label="Select PDF or image files"
               className="sr-only"
               onChange={(e) => {
                 void handleFiles(e.target.files);
@@ -164,10 +170,11 @@ export function UploadDocumentModal() {
             </div>
 
             <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
-              Drop PDF files here, or choose from device
+              Drop PDF, PNG, or JPEG files here, or choose from device
             </p>
             <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
-              Supports .pdf files up to {formatLimitMb(maxUploadSizeBytes)} per file
+              Supports .pdf, .png, .jpg, and .jpeg up to {formatLimitMb(maxUploadSizeBytes)} per file
+              {maxOcrPages ? ` · up to ${maxOcrPages} pages` : ''}
             </p>
 
             <button
@@ -177,7 +184,7 @@ export function UploadDocumentModal() {
               className={buttonClasses('primary', 'md', 'mt-4 w-full sm:w-auto px-5')}
             >
               <Upload className="h-4 w-4" aria-hidden="true" />
-              <span>{isCheckingFiles ? 'Validating files...' : 'Choose PDF Files'}</span>
+              <span>{isCheckingFiles ? 'Validating files...' : 'Choose Files'}</span>
             </button>
           </div>
 
@@ -188,8 +195,8 @@ export function UploadDocumentModal() {
                 <div className="flex items-start gap-2.5 rounded-md border border-emerald-600/25 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-800 dark:text-emerald-300">
                   <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
                   <span>
-                    Started text extraction for {feedback.accepted}{' '}
-                    {feedback.accepted === 1 ? 'PDF document' : 'PDF documents'}.
+                    Started processing {feedback.accepted}{' '}
+                    {feedback.accepted === 1 ? 'document' : 'documents'}.
                   </span>
                 </div>
               )}
@@ -223,41 +230,54 @@ export function UploadDocumentModal() {
                 Active ingestion queue
               </div>
               <div className="divide-y divide-[var(--dm-border)] rounded-md border border-[var(--dm-border)] bg-[var(--dm-bg-elevated)]">
-                {activeQueue.map((doc) => (
-                  <div key={doc.id} className="px-3.5 py-2.5 space-y-1.5">
-                    <div className="flex items-center justify-between gap-3">
-                      <span className="truncate text-xs font-medium text-zinc-900 dark:text-zinc-100">
-                        {doc.fileName}
-                      </span>
-                      <StatusLabel status={doc.status} progress={doc.uploadProgress} />
+                {activeQueue.map((doc) => {
+                  const failed = isFailedStatus(doc.status);
+                  const needsOcr = doc.status === 'ocr_required';
+                  return (
+                    <div key={doc.id} className="px-3.5 py-2.5 space-y-1.5">
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="truncate text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                          {doc.fileName}
+                        </span>
+                        <StatusLabel status={doc.status} progress={doc.uploadProgress} />
+                      </div>
+                      <div className="h-1 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800">
+                        <div
+                          className={`h-full transition-all duration-200 ${
+                            failed
+                              ? 'bg-red-600 dark:bg-red-500'
+                              : needsOcr
+                                ? 'bg-amber-600 dark:bg-amber-500'
+                                : 'bg-zinc-900 dark:bg-zinc-100'
+                          }`}
+                          style={{
+                            width: `${failed ? 100 : needsOcr ? 100 : doc.uploadProgress}%`,
+                          }}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+                        <span className="truncate">
+                          {doc.errorMessage ??
+                            doc.ocrErrorMessage ??
+                            doc.processingStageLabel ??
+                            'Processing'}
+                        </span>
+                        <span className="font-mono-tabular shrink-0">
+                          {formatFileSize(doc.fileSizeBytes)}
+                        </span>
+                      </div>
                     </div>
-                    <div className="h-1 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800">
-                      <div
-                        className={`h-full transition-all duration-200 ${
-                          doc.status === 'failed'
-                            ? 'bg-red-600 dark:bg-red-500'
-                            : 'bg-zinc-900 dark:bg-zinc-100'
-                        }`}
-                        style={{ width: `${doc.status === 'failed' ? 100 : doc.uploadProgress}%` }}
-                      />
-                    </div>
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
-                      <span className="truncate">
-                        {doc.errorMessage ?? doc.processingStageLabel ?? 'Processing'}
-                      </span>
-                      <span className="font-mono-tabular shrink-0">
-                        {formatFileSize(doc.fileSizeBytes)}
-                      </span>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
 
-          {/* Honest client-side ingestion notice */}
+          {/* Honest ingestion notice */}
           <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed border-t border-[var(--dm-border)] pt-3">
-            Uploaded PDFs, extracted page text, and text chunks are processed locally using PDF.js and saved in your browser&apos;s IndexedDB. Scanned PDFs without a text layer are flagged as requiring OCR.
+            {backendMode
+              ? 'Native PDF text is extracted directly via PDF.js without unnecessary OCR. Scanned pages and uploaded PNG/JPEG images are stored privately in S3 object storage and can be processed with your configured online OCR provider.'
+              : 'In browser-only mode, PDFs, extracted page text, and chunks are stored in IndexedDB. Scanned PDFs and uploaded images require backend mode with an online OCR provider.'}
           </p>
         </div>
       </div>

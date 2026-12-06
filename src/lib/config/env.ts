@@ -61,6 +61,27 @@ export interface GlobalChatEnvConfig {
   providerOptions?: Record<string, unknown>;
 }
 
+export interface GlobalOcrEnvConfig {
+  providerId: string;
+  displayName: string;
+  baseUrl: string;
+  endpointPath: string;
+  apiKey: string;
+  model?: string;
+  timeoutMs: number;
+  maxRetries: number;
+  customHeaders?: Record<string, string>;
+  providerOptions?: Record<string, unknown>;
+}
+
+export interface OcrLimitsConfig {
+  maxFileSizeBytes: number;
+  maxPagesPerDocument: number;
+  minNativePageChars: number;
+  defaultTimeoutMs: number;
+  defaultMaxRetries: number;
+}
+
 export interface BackendReadiness {
   backendConfigured: boolean;
   databaseConfigured: boolean;
@@ -70,6 +91,8 @@ export interface BackendReadiness {
   personalProvidersAllowed: boolean;
   chatConfigured: boolean;
   chatPersonalProvidersAllowed: boolean;
+  ocrConfigured: boolean;
+  ocrPersonalProvidersAllowed: boolean;
   credentialEncryptionConfigured: boolean;
   missingEnvVars: string[];
 }
@@ -412,6 +435,86 @@ export function getGlobalChatEnvConfig(
   };
 }
 
+export function isOcrPersonalProvidersAllowed(env: EnvSource = process.env): boolean {
+  return parseBooleanFlag(readTrimmed(env, 'OCR_ALLOW_PERSONAL_PROVIDERS'), true);
+}
+
+export function getOcrLimitsConfig(env: EnvSource = process.env): OcrLimitsConfig {
+  const parseClampedInt = (key: string, fallback: number, min: number, max: number): number => {
+    const raw = readTrimmed(env, key);
+    if (!raw) return fallback;
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isFinite(parsed)) return fallback;
+    return Math.min(Math.max(parsed, min), max);
+  };
+
+  return {
+    maxFileSizeBytes: parseClampedInt('OCR_MAX_FILE_SIZE_BYTES', 25 * 1024 * 1024, 1024, 100 * 1024 * 1024),
+    maxPagesPerDocument: parseClampedInt('OCR_MAX_PAGES', 100, 1, 1000),
+    minNativePageChars: parseClampedInt('OCR_MIN_NATIVE_PAGE_CHARS', 25, 1, 500),
+    defaultTimeoutMs: parseClampedInt('OCR_TIMEOUT', 45_000, 1_000, 180_000),
+    defaultMaxRetries: parseClampedInt('OCR_MAX_RETRIES', 2, 0, 5),
+  };
+}
+
+export function getGlobalOcrEnvConfig(
+  env: EnvSource = process.env,
+): GlobalOcrEnvConfig | null {
+  const providerId = readTrimmed(env, 'OCR_PROVIDER');
+  const baseUrl = readTrimmed(env, 'OCR_BASE_URL');
+  const apiKey = readTrimmed(env, 'OCR_API_KEY');
+  const model = readTrimmed(env, 'OCR_MODEL');
+
+  const anyPrimarySet = Boolean(providerId || baseUrl || apiKey);
+  if (!anyPrimarySet) {
+    return null;
+  }
+
+  const missing: string[] = [];
+  if (!providerId) missing.push('OCR_PROVIDER');
+  if (!baseUrl) missing.push('OCR_BASE_URL');
+  if (!apiKey) missing.push('OCR_API_KEY');
+
+  if (missing.length > 0) {
+    throw new EnvironmentConfigurationError(
+      `Global OCR provider configuration is incomplete. Missing: ${missing.join(', ')}.`,
+      missing,
+    );
+  }
+
+  const limits = getOcrLimitsConfig(env);
+  const rawHeaders = parseOptionalJsonRecord<Record<string, unknown>>(
+    readTrimmed(env, 'OCR_CUSTOM_HEADERS'),
+    'OCR_CUSTOM_HEADERS',
+  );
+  const customHeaders = rawHeaders
+    ? Object.fromEntries(
+        Object.entries(rawHeaders).map(([k, v]) => [k, String(v)]),
+      )
+    : undefined;
+
+  const providerOptions = parseOptionalJsonRecord<Record<string, unknown>>(
+    readTrimmed(env, 'OCR_PROVIDER_OPTIONS'),
+    'OCR_PROVIDER_OPTIONS',
+  );
+
+  const normalizedId = providerId!.toLowerCase();
+  const defaultPath = normalizedId === 'openai-compatible' ? '/chat/completions' : '/ocr';
+
+  return {
+    providerId: normalizedId,
+    displayName: readTrimmed(env, 'OCR_DISPLAY_NAME') ?? `Global (${providerId})`,
+    baseUrl: baseUrl!.replace(/\/+$/, ''),
+    endpointPath: readTrimmed(env, 'OCR_ENDPOINT_PATH') ?? defaultPath,
+    apiKey: apiKey!,
+    model,
+    timeoutMs: limits.defaultTimeoutMs,
+    maxRetries: limits.defaultMaxRetries,
+    customHeaders,
+    providerOptions,
+  };
+}
+
 export function getS3Config(env: EnvSource = process.env): S3StorageConfig {
   const endpoint = readTrimmed(env, 'S3_ENDPOINT');
   const region = readTrimmed(env, 'S3_REGION') ?? 'us-east-1';
@@ -461,6 +564,7 @@ export function getBackendReadiness(env: EnvSource = process.env): BackendReadin
   let s3Configured = false;
   let embeddingConfigured = false;
   let chatConfigured = false;
+  let ocrConfigured = false;
   let credentialEncryptionConfigured = false;
 
   try {
@@ -503,6 +607,12 @@ export function getBackendReadiness(env: EnvSource = process.env): BackendReadin
   }
 
   try {
+    ocrConfigured = getGlobalOcrEnvConfig(env) !== null;
+  } catch {
+    ocrConfigured = false;
+  }
+
+  try {
     getCredentialEncryptionKey(env);
     credentialEncryptionConfigured = true;
   } catch {
@@ -518,6 +628,8 @@ export function getBackendReadiness(env: EnvSource = process.env): BackendReadin
     personalProvidersAllowed: isPersonalProvidersAllowed(env),
     chatConfigured,
     chatPersonalProvidersAllowed: isChatPersonalProvidersAllowed(env),
+    ocrConfigured,
+    ocrPersonalProvidersAllowed: isOcrPersonalProvidersAllowed(env),
     credentialEncryptionConfigured,
     missingEnvVars: Array.from(missingEnvVars),
   };

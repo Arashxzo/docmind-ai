@@ -1,7 +1,8 @@
 import type { DocumentPageSection } from '../../types';
 import {
-  assessDocumentTextLayer,
+  analyzeDocumentPagesForOcr,
   buildDocumentSummaryFromPages,
+  DEFAULT_MIN_NATIVE_PAGE_CHARS,
   type PdfTextItemLike,
   reconstructPageTextFromItems,
 } from './normalize';
@@ -16,6 +17,8 @@ export interface PdfExtractionOptions {
   documentTitle: string;
   signal?: AbortSignal;
   onProgress?: (progress: PdfExtractionProgress) => void;
+  minNativePageChars?: number;
+  maxPages?: number;
 }
 
 export interface PdfExtractionResult {
@@ -23,6 +26,8 @@ export interface PdfExtractionResult {
   pages: DocumentPageSection[];
   hasExtractableText: boolean;
   requiresOcr: boolean;
+  ocrRequiredPages: number[];
+  nativePageCount: number;
   totalChars: number;
   summary: string;
   pdfTitle?: string;
@@ -81,6 +86,17 @@ export async function extractPdfDocument(
       );
     }
 
+    if (
+      typeof options.maxPages === 'number' &&
+      options.maxPages > 0 &&
+      totalPages > options.maxPages
+    ) {
+      throw new PdfProcessingError(
+        'PAGE_LIMIT_EXCEEDED',
+        `This PDF has ${totalPages} pages, which exceeds the configured maximum limit of ${options.maxPages} pages.`,
+      );
+    }
+
     let pdfTitle: string | undefined;
     try {
       const metadata = await pdfDocument.getMetadata();
@@ -92,7 +108,7 @@ export async function extractPdfDocument(
       // Optional metadata failure must not block text extraction
     }
 
-    const pages: DocumentPageSection[] = [];
+    const rawPages: DocumentPageSection[] = [];
 
     for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
       if (options.signal?.aborted) {
@@ -106,7 +122,7 @@ export async function extractPdfDocument(
           textContent.items as PdfTextItemLike[],
         );
 
-        pages.push({
+        rawPages.push({
           pageNumber,
           heading: `Page ${pageNumber} · ${options.documentTitle}`,
           content: reconstructed,
@@ -120,25 +136,34 @@ export async function extractPdfDocument(
       options.onProgress?.({ currentPage: pageNumber, totalPages });
     }
 
-    const assessment = assessDocumentTextLayer(pages);
+    const analysis = analyzeDocumentPagesForOcr(
+      rawPages,
+      options.minNativePageChars ?? DEFAULT_MIN_NATIVE_PAGE_CHARS,
+    );
     const summary = buildDocumentSummaryFromPages(
-      pages,
-      assessment.requiresOcr,
+      analysis.pages,
+      analysis.requiresOcr,
       totalPages,
+      analysis.ocrRequiredPages,
     );
 
     return {
       pageCount: totalPages,
-      pages,
-      hasExtractableText: assessment.hasExtractableText,
-      requiresOcr: assessment.requiresOcr,
-      totalChars: assessment.totalChars,
+      pages: analysis.pages,
+      hasExtractableText: analysis.hasExtractableText,
+      requiresOcr: analysis.requiresOcr,
+      ocrRequiredPages: analysis.ocrRequiredPages,
+      nativePageCount: analysis.nativePages.length,
+      totalChars: analysis.totalChars,
       summary,
       pdfTitle,
     };
   } catch (err) {
     if (options.signal?.aborted) {
       throw createAbortError();
+    }
+    if (err instanceof PdfProcessingError) {
+      throw err;
     }
     const sanitized = sanitizePdfError(err);
     throw new PdfProcessingError(sanitized.code, sanitized.message);

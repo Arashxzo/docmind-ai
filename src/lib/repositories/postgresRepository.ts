@@ -13,12 +13,16 @@ import {
 import type {
   ChatMessage,
   Conversation,
+  DocumentOcrStatus,
+  DocumentPageExtractionSource,
   DocumentPageSection,
   DocumentProcessingStatus,
+  PageOcrStatus,
   PdfChunk,
   PdfDocument,
   PdfErrorCode,
   SourceCitation,
+  SupportedDocumentMimeType,
   WorkspaceSettings,
 } from '@/types';
 
@@ -40,6 +44,9 @@ function mapPageRow(row: DocumentPageRow): DocumentPageSection {
     content: row.content,
     charCount: row.charCount,
     isEmpty: row.isEmpty,
+    extractionSource: (row.extractionSource as DocumentPageExtractionSource) || 'native',
+    ocrStatus: (row.ocrStatus as PageOcrStatus) || 'not_required',
+    ocrError: row.ocrError ?? undefined,
     highlights: Array.isArray(row.highlights) && row.highlights.length > 0 ? row.highlights : undefined,
   };
 }
@@ -52,7 +59,7 @@ function mapDocumentRow(row: DocumentRow, pages: DocumentPageSection[] = []): Pd
     fileName: row.fileName,
     fileSizeBytes: Number(row.fileSizeBytes),
     pageCount: row.pageCount,
-    mimeType: 'application/pdf',
+    mimeType: (row.mimeType as SupportedDocumentMimeType) || 'application/pdf',
     status: row.status as DocumentProcessingStatus,
     uploadProgress: row.uploadProgress,
     processingStageLabel: row.processingStageLabel ?? undefined,
@@ -66,6 +73,11 @@ function mapDocumentRow(row: DocumentRow, pages: DocumentPageSection[] = []): Pd
     errorCode: (row.errorCode as PdfErrorCode | null) ?? undefined,
     hasExtractableText: row.hasExtractableText,
     requiresOcr: row.requiresOcr,
+    ocrStatus: (row.ocrStatus as DocumentOcrStatus) || (row.requiresOcr ? 'required' : 'not_required'),
+    ocrPagesTotal: row.ocrPagesTotal ?? 0,
+    ocrPagesCompleted: row.ocrPagesCompleted ?? 0,
+    ocrPagesFailed: row.ocrPagesFailed ?? 0,
+    ocrRequiredPages: Array.isArray(row.ocrRequiredPages) ? row.ocrRequiredPages : [],
     contentHash: row.contentHash ?? undefined,
     chunkCount: row.chunkCount,
     extractedCharCount: row.extractedCharCount,
@@ -194,6 +206,8 @@ export async function createDocumentRecord(input: {
   title: string;
   fileName: string;
   fileSizeBytes: number;
+  mimeType?: SupportedDocumentMimeType;
+  pageCount?: number;
   storageKey: string;
   storageBucket: string;
   category: string;
@@ -201,9 +215,20 @@ export async function createDocumentRecord(input: {
   status?: DocumentProcessingStatus;
   uploadProgress?: number;
   processingStageLabel?: string;
+  requiresOcr?: boolean;
+  ocrStatus?: DocumentOcrStatus;
+  ocrRequiredPages?: number[];
 }): Promise<PdfDocument> {
   const db = getDb();
   const now = new Date();
+  const mimeType: SupportedDocumentMimeType = input.mimeType ?? 'application/pdf';
+  const isImage = mimeType === 'image/png' || mimeType === 'image/jpeg';
+  const pageCount = input.pageCount ?? (isImage ? 1 : 0);
+  const requiresOcr = input.requiresOcr ?? isImage;
+  const ocrStatus: DocumentOcrStatus =
+    input.ocrStatus ?? (isImage ? 'required' : 'not_required');
+  const ocrRequiredPages = input.ocrRequiredPages ?? (isImage ? [1] : []);
+
   const [inserted] = await db
     .insert(documents)
     .values({
@@ -213,8 +238,8 @@ export async function createDocumentRecord(input: {
       title: input.title,
       fileName: input.fileName,
       fileSizeBytes: input.fileSizeBytes,
-      pageCount: 0,
-      mimeType: 'application/pdf',
+      pageCount,
+      mimeType,
       status: input.status ?? 'validating',
       uploadProgress: input.uploadProgress ?? 25,
       processingStageLabel:
@@ -222,10 +247,15 @@ export async function createDocumentRecord(input: {
       storageKey: input.storageKey,
       storageBucket: input.storageBucket,
       category: input.category || 'Research',
-      summary: 'Processing PDF document…',
+      summary: isImage ? 'Image document ready for OCR text extraction.' : 'Processing PDF document…',
       contentHash: input.contentHash,
       hasExtractableText: false,
-      requiresOcr: false,
+      requiresOcr,
+      ocrStatus,
+      ocrPagesTotal: ocrRequiredPages.length,
+      ocrPagesCompleted: 0,
+      ocrPagesFailed: 0,
+      ocrRequiredPages,
       chunkCount: 0,
       extractedCharCount: 0,
       uploadedAt: now,
@@ -239,12 +269,17 @@ export async function createDocumentRecord(input: {
 export async function saveDocumentIngestionForUser(params: {
   userId: string;
   documentId: string;
-  status: 'ready' | 'failed';
+  status: 'ready' | 'ocr_required' | 'failed' | 'ocr_failed';
   pageCount: number;
   summary: string;
   processingStageLabel?: string;
   hasExtractableText: boolean;
   requiresOcr: boolean;
+  ocrStatus?: DocumentOcrStatus;
+  ocrPagesTotal?: number;
+  ocrPagesCompleted?: number;
+  ocrPagesFailed?: number;
+  ocrRequiredPages?: number[];
   extractedCharCount: number;
   errorCode?: PdfErrorCode;
   errorMessage?: string;
@@ -273,18 +308,42 @@ export async function saveDocumentIngestionForUser(params: {
     }
 
     const docRow = existingRows[0];
+    const ocrRequiredPages = params.ocrRequiredPages ?? [];
+    const computedOcrStatus: DocumentOcrStatus =
+      params.ocrStatus ??
+      (params.status === 'ocr_required'
+        ? 'required'
+        : params.status === 'ocr_failed'
+          ? 'failed'
+          : params.requiresOcr
+            ? 'required'
+            : 'not_required');
+
+    const uploadProgress =
+      params.status === 'ready'
+        ? 100
+        : params.status === 'ocr_required'
+          ? 45
+          : 0;
+
+    const shouldPersistChunks = params.status === 'ready';
 
     const [updatedDoc] = await tx
       .update(documents)
       .set({
         status: params.status,
         pageCount: params.pageCount,
-        uploadProgress: params.status === 'ready' ? 100 : 0,
+        uploadProgress,
         processingStageLabel: params.processingStageLabel ?? null,
         summary: params.summary,
         hasExtractableText: params.hasExtractableText,
         requiresOcr: params.requiresOcr,
-        chunkCount: params.chunks.length,
+        ocrStatus: computedOcrStatus,
+        ocrPagesTotal: params.ocrPagesTotal ?? ocrRequiredPages.length,
+        ocrPagesCompleted: params.ocrPagesCompleted ?? 0,
+        ocrPagesFailed: params.ocrPagesFailed ?? 0,
+        ocrRequiredPages,
+        chunkCount: shouldPersistChunks ? params.chunks.length : 0,
         extractedCharCount: params.extractedCharCount,
         errorCode: params.errorCode ?? null,
         errorMessage: params.errorMessage ?? null,
@@ -293,7 +352,7 @@ export async function saveDocumentIngestionForUser(params: {
       .where(and(eq(documents.id, params.documentId), eq(documents.ownerUserId, params.userId)))
       .returning();
 
-    if (params.status === 'ready') {
+    if (params.status === 'ready' || params.status === 'ocr_required') {
       await tx
         .delete(documentPages)
         .where(
@@ -323,13 +382,16 @@ export async function saveDocumentIngestionForUser(params: {
             content: page.content,
             charCount: page.charCount ?? page.content.length,
             isEmpty: Boolean(page.isEmpty),
+            extractionSource: page.extractionSource ?? (page.isEmpty ? 'empty' : 'native'),
+            ocrStatus: page.ocrStatus ?? (page.isEmpty && params.requiresOcr ? 'pending' : 'not_required'),
+            ocrError: page.ocrError ?? null,
             highlights: page.highlights ?? [],
             createdAt: now,
           })),
         );
       }
 
-      if (params.chunks.length > 0) {
+      if (shouldPersistChunks && params.chunks.length > 0) {
         await tx.insert(documentChunks).values(
           params.chunks.map((chunk) => ({
             id: chunk.id,

@@ -1,6 +1,7 @@
 import {
   type Conversation,
   type DocumentFilterQuery,
+  isFailedStatus,
   isProcessingStatus,
   type PdfDocument,
 } from '../types';
@@ -13,7 +14,11 @@ export function filterAndSortDocuments(
 
   const filtered = documents.filter((doc) => {
     if (query.status === 'processing') {
-      if (!isProcessingStatus(doc.status)) {
+      if (!isProcessingStatus(doc.status) && doc.status !== 'ocr_required') {
+        return false;
+      }
+    } else if (query.status === 'failed') {
+      if (!isFailedStatus(doc.status)) {
         return false;
       }
     } else if (query.status !== 'all' && doc.status !== query.status) {

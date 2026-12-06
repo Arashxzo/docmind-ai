@@ -22,6 +22,13 @@
       "when": 1796544194410,
       "tag": "0002_phase7_chat_providers",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796546232879,
+      "tag": "0003_phase8_ocr",
+      "breakpoints": true
     }
   ]
 }

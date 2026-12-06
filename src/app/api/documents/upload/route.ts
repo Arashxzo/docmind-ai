@@ -1,12 +1,12 @@
 import { NextResponse } from 'next/server';
-import { getBackendReadiness } from '@/lib/config/env';
+import { getBackendReadiness, getOcrLimitsConfig } from '@/lib/config/env';
 import { assertSameOriginMutation, toSafeApiErrorResponse } from '@/lib/auth/security';
 import { ensureUserWorkspace, requireServerSession } from '@/lib/auth/session';
 import {
   computeSha256Hex,
-  DEFAULT_MAX_PDF_SIZE_BYTES,
-  hasPdfMagicHeader,
-  validatePdfFileMetadata,
+  detectDocumentMagicMimeType,
+  stripDocumentExtension,
+  validateSupportedDocumentMetadata,
 } from '@/lib/pdf/validation';
 import {
   createDocumentRecord,
@@ -48,24 +48,25 @@ export async function POST(request: Request): Promise<NextResponse> {
 
     if (!(fileEntry instanceof File)) {
       return NextResponse.json(
-        { error: 'A PDF file field ("file") is required.', code: 'BAD_REQUEST' },
+        { error: 'A supported PDF, PNG, or JPEG file field ("file") is required.', code: 'BAD_REQUEST' },
         { status: 400 },
       );
     }
 
-    const metaValidation = validatePdfFileMetadata(
+    const limits = getOcrLimitsConfig();
+    const metaValidation = validateSupportedDocumentMetadata(
       {
         name: fileEntry.name,
         type: fileEntry.type,
         size: fileEntry.size,
       },
-      DEFAULT_MAX_PDF_SIZE_BYTES,
+      limits.maxFileSizeBytes,
     );
 
     if (!metaValidation.valid) {
       return NextResponse.json(
         {
-          error: metaValidation.reason ?? 'Invalid PDF file.',
+          error: metaValidation.reason ?? 'Invalid document file.',
           code: metaValidation.code ?? 'INVALID_TYPE',
         },
         { status: 400 },
@@ -74,11 +75,26 @@ export async function POST(request: Request): Promise<NextResponse> {
 
     const buffer = await fileEntry.arrayBuffer();
     const bytes = new Uint8Array(buffer);
+    const detectedMimeType = detectDocumentMagicMimeType(bytes);
 
-    if (!hasPdfMagicHeader(bytes.subarray(0, 1024))) {
+    if (!detectedMimeType) {
       return NextResponse.json(
         {
-          error: 'Invalid PDF signature. Uploaded file does not begin with a valid %PDF- header.',
+          error:
+            'Invalid file signature. Uploaded file content must be a valid PDF (%PDF-), PNG, or JPEG.',
+          code: 'INVALID_SIGNATURE',
+        },
+        { status: 400 },
+      );
+    }
+
+    if (
+      metaValidation.detectedMimeType &&
+      metaValidation.detectedMimeType !== detectedMimeType
+    ) {
+      return NextResponse.json(
+        {
+          error: `File signature mismatch: "${fileEntry.name}" appears to be ${detectedMimeType} instead of ${metaValidation.detectedMimeType}.`,
           code: 'INVALID_SIGNATURE',
         },
         { status: 400 },
@@ -95,7 +111,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     if (existingDuplicate) {
       return NextResponse.json(
         {
-          error: `Duplicate PDF detected: already uploaded as "${existingDuplicate.fileName}".`,
+          error: `Duplicate document detected: already uploaded as "${existingDuplicate.fileName}".`,
           code: 'DUPLICATE_FILE',
           existingDocumentId: existingDuplicate.id,
         },
@@ -124,7 +140,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     await storage.putObject({
       key: storageKey,
       body: bytes,
-      contentType: 'application/pdf',
+      contentType: detectedMimeType,
       contentLength: bytes.byteLength,
       metadata: {
         ownerUserId: session.user.id,
@@ -133,7 +149,9 @@ export async function POST(request: Request): Promise<NextResponse> {
     });
 
     const cleanTitle =
-      fileEntry.name.replace(/\.pdf$/i, '').replace(/[-_]+/g, ' ').trim() || fileEntry.name;
+      stripDocumentExtension(fileEntry.name).replace(/[-_]+/g, ' ').trim() || fileEntry.name;
+
+    const isImage = detectedMimeType === 'image/png' || detectedMimeType === 'image/jpeg';
 
     try {
       const created = await createDocumentRecord({
@@ -143,13 +161,20 @@ export async function POST(request: Request): Promise<NextResponse> {
         title: cleanTitle,
         fileName: fileEntry.name,
         fileSizeBytes: fileEntry.size,
+        mimeType: detectedMimeType,
+        pageCount: isImage ? 1 : 0,
+        requiresOcr: isImage,
+        ocrStatus: isImage ? 'required' : 'not_required',
+        ocrRequiredPages: isImage ? [1] : [],
         storageKey,
         storageBucket: storage.getBucketName(),
         category,
         contentHash,
-        status: 'validating',
-        uploadProgress: 26,
-        processingStageLabel: 'Stored in private object storage · Extracting PDF text',
+        status: isImage ? 'ocr_required' : 'validating',
+        uploadProgress: isImage ? 45 : 26,
+        processingStageLabel: isImage
+          ? 'Image stored in private object storage · Ready for OCR'
+          : 'Stored in private object storage · Extracting PDF text',
       });
 
       return NextResponse.json({ document: created }, { status: 201 });
@@ -159,6 +184,6 @@ export async function POST(request: Request): Promise<NextResponse> {
       throw dbErr;
     }
   } catch (err) {
-    return toSafeApiErrorResponse(err, 'Failed to upload PDF document.');
+    return toSafeApiErrorResponse(err, 'Failed to upload document.');
   }
 }

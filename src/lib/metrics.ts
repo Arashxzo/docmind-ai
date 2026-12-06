@@ -1,4 +1,4 @@
-import type { Conversation, PdfDocument } from '../types';
+import { isFailedStatus, type Conversation, type PdfDocument } from '../types';
 import { DEFAULT_MAX_PDF_SIZE_BYTES, validatePdfFileMetadata } from './pdf/validation';
 
 export interface WorkspaceMetrics {
@@ -25,7 +25,7 @@ export function computeWorkspaceMetrics(
   for (const doc of documents) {
     if (doc.status === 'ready') {
       readyDocuments += 1;
-    } else if (doc.status === 'failed') {
+    } else if (isFailedStatus(doc.status)) {
       failedDocuments += 1;
     } else {
       processingDocuments += 1;

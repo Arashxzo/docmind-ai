@@ -9,9 +9,11 @@ import {
   Database,
   FileText,
   FolderOpen,
+  Image as ImageIcon,
   Loader2,
   MessageSquare,
   RotateCcw,
+  ScanText,
   Search,
   Square,
   Trash2,
@@ -34,6 +36,7 @@ import {
 import {
   type DocumentProcessingStatus,
   type DocumentSortField,
+  isFailedStatus,
   isProcessingStatus,
   type SortDirection,
 } from '@/types';
@@ -52,6 +55,7 @@ interface DocEmbeddingStatusItem {
 const STATUS_TABS: { id: DocumentProcessingStatus | 'processing' | 'all'; label: string }[] = [
   { id: 'all', label: 'All' },
   { id: 'ready', label: 'Ready' },
+  { id: 'ocr_required', label: 'OCR Needed' },
   { id: 'processing', label: 'Processing' },
   { id: 'failed', label: 'Failed' },
 ];
@@ -64,12 +68,15 @@ export function DocumentLibraryView() {
     documents,
     isHydrated,
     backendMode,
+    backendReadiness,
     authStatus,
     storageError,
     dismissStorageError,
     openUploadModal,
     deleteDocument,
     retryDocumentProcessing,
+    runDocumentOcr,
+    cancelDocumentOcr,
     clearAllDocuments,
     restoreSeedWorkspace,
     createConversation,
@@ -188,7 +195,12 @@ export function DocumentLibraryView() {
   );
 
   const failedCount = useMemo(
-    () => documents.filter((d) => d.status === 'failed').length,
+    () => documents.filter((d) => isFailedStatus(d.status)).length,
+    [documents],
+  );
+
+  const ocrPendingCount = useMemo(
+    () => documents.filter((d) => d.status === 'ocr_required').length,
     [documents],
   );
 
@@ -248,13 +260,13 @@ export function DocumentLibraryView() {
               className={buttonClasses('primary', 'sm', 'flex-1 sm:flex-none')}
             >
               <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Upload PDF</span>
+              <span>Upload Document</span>
             </button>
           </>
         }
       />
 
-      {/* Workspace / Failed Ingestion Error Banners */}
+      {/* Workspace / Failed Ingestion / OCR Error Banners */}
       {storageError && (
         <div
           role="alert"
@@ -278,14 +290,38 @@ export function DocumentLibraryView() {
       {failedCount > 0 && (
         <div
           role="alert"
-          className="flex items-center justify-between gap-3 rounded-[var(--dm-radius-surface)] border border-red-600/25 bg-red-500/8 px-4 py-2.5 text-xs text-red-800 dark:text-red-200"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--dm-radius-surface)] border border-red-600/25 bg-red-500/8 px-4 py-2.5 text-xs text-red-800 dark:text-red-200"
         >
           <div className="flex items-center gap-2">
             <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>
-              {failedCount} {failedCount === 1 ? 'document' : 'documents'} failed processing. Retry or remove affected files below.
+              {failedCount} {failedCount === 1 ? 'document' : 'documents'} failed processing or OCR. Retry or inspect affected files below.
             </span>
           </div>
+          {backendMode && (
+            <Link href="/settings#ocr-providers" className="font-medium underline underline-offset-2">
+              OCR Settings
+            </Link>
+          )}
+        </div>
+      )}
+
+      {ocrPendingCount > 0 && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--dm-radius-surface)] border border-amber-600/25 bg-amber-500/8 px-4 py-2.5 text-xs text-amber-900 dark:text-amber-200"
+        >
+          <div className="flex items-center gap-2">
+            <ScanText className="h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400" aria-hidden="true" />
+            <span>
+              {ocrPendingCount} {ocrPendingCount === 1 ? 'document needs' : 'documents need'} OCR for scanned pages or images before RAG indexing.
+            </span>
+          </div>
+          {backendMode && !backendReadiness?.ocrConfigured && (
+            <Link href="/settings#ocr-providers" className="font-medium underline underline-offset-2 shrink-0">
+              Configure OCR Provider
+            </Link>
+          )}
         </div>
       )}
 
@@ -336,7 +372,7 @@ export function DocumentLibraryView() {
           <div
             role="group"
             aria-label="Filter by processing status"
-            className="grid grid-cols-4 sm:inline-flex items-center gap-1 rounded-md bg-[var(--dm-bg-elevated)] p-1 border border-[var(--dm-border)] shrink-0"
+            className="grid grid-cols-3 sm:inline-flex flex-wrap items-center gap-1 rounded-md bg-[var(--dm-bg-elevated)] p-1 border border-[var(--dm-border)] shrink-0"
           >
             {STATUS_TABS.map((tab) => {
               const active = statusFilter === tab.id;
@@ -410,7 +446,7 @@ export function DocumentLibraryView() {
         <EmptyState
           icon={<FolderOpen className="h-5 w-5" aria-hidden="true" />}
           title="No documents in your library"
-          description="Upload a PDF to track processing states and inspect pages, or restore the sample workspace documents."
+          description="Upload a PDF, PNG, or JPEG document to extract text, run OCR on scans, and search across pages."
           actions={
             <>
               <button
@@ -419,7 +455,7 @@ export function DocumentLibraryView() {
                 className={buttonClasses('primary', 'md')}
               >
                 <Upload className="h-4 w-4" aria-hidden="true" />
-                <span>Upload PDF</span>
+                <span>Upload Document</span>
               </button>
               {!backendMode && (
                 <button
@@ -438,7 +474,7 @@ export function DocumentLibraryView() {
         <EmptyState
           dashed={false}
           icon={<Search className="h-5 w-5" aria-hidden="true" />}
-          title="No matching PDFs found"
+          title="No matching documents found"
           description="Adjust your search query or clear active filters to view all library documents."
           actions={
             <button
@@ -481,10 +517,20 @@ export function DocumentLibraryView() {
                   <span className="font-mono-tabular">{formatFileSize(doc.fileSizeBytes)}</span>
                   <span aria-hidden="true">·</span>
                   <span>{formatShortDate(doc.uploadedAt)}</span>
-                  {doc.requiresOcr && (
+                  {doc.requiresOcr && doc.status !== 'ready' && (
                     <span className="inline-flex items-center gap-2 whitespace-nowrap text-amber-700 dark:text-amber-400 font-medium">
                       <span aria-hidden="true" className="text-zinc-500 dark:text-zinc-400 font-normal">·</span>
-                      <span>OCR required</span>
+                      <span>
+                        {doc.ocrPagesTotal
+                          ? `OCR ${doc.ocrPagesCompleted ?? 0}/${doc.ocrPagesTotal} pp.`
+                          : 'OCR required'}
+                      </span>
+                    </span>
+                  )}
+                  {doc.ocrStatus === 'completed' && doc.status === 'ready' && (
+                    <span className="inline-flex items-center gap-2 whitespace-nowrap text-emerald-700 dark:text-emerald-400 font-medium">
+                      <span aria-hidden="true" className="text-zinc-500 dark:text-zinc-400 font-normal">·</span>
+                      <span>OCR text ready</span>
                     </span>
                   )}
                 </div>
@@ -495,9 +541,9 @@ export function DocumentLibraryView() {
                   </div>
                 )}
 
-                {doc.status === 'failed' && (
+                {isFailedStatus(doc.status) && (
                   <div className="text-xs text-red-700 dark:text-red-300 bg-red-500/10 border border-red-600/20 rounded px-2.5 py-1.5">
-                    {doc.errorMessage ?? doc.processingStageLabel ?? 'PDF processing failed.'}
+                    {doc.errorMessage ?? doc.ocrErrorMessage ?? doc.processingStageLabel ?? 'Document processing failed.'}
                   </div>
                 )}
 
@@ -536,11 +582,38 @@ export function DocumentLibraryView() {
                   );
                 })()}
 
-                <div className="flex items-center gap-2 pt-1">
-                  {doc.status === 'failed' ? (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {doc.status === 'ocr_processing' ? (
                     <button
                       type="button"
-                      onClick={() => retryDocumentProcessing(doc.id)}
+                      onClick={() => void cancelDocumentOcr(doc.id)}
+                      className={buttonClasses('secondary', 'sm', 'flex-1 text-red-700 dark:text-red-300')}
+                    >
+                      <Square className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Cancel OCR</span>
+                    </button>
+                  ) : doc.status === 'ocr_required' && backendMode ? (
+                    <button
+                      type="button"
+                      onClick={() => void runDocumentOcr(doc.id)}
+                      className={buttonClasses('secondary', 'sm', 'flex-1')}
+                    >
+                      <ScanText className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Run OCR</span>
+                    </button>
+                  ) : doc.status === 'ocr_failed' && backendMode ? (
+                    <button
+                      type="button"
+                      onClick={() => void runDocumentOcr(doc.id, { retryFailedOnly: true })}
+                      className={buttonClasses('secondary', 'sm', 'flex-1')}
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Retry OCR</span>
+                    </button>
+                  ) : doc.status === 'failed' ? (
+                    <button
+                      type="button"
+                      onClick={() => void retryDocumentProcessing(doc.id)}
                       className={buttonClasses('secondary', 'sm', 'flex-1')}
                     >
                       <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -567,7 +640,7 @@ export function DocumentLibraryView() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => deleteDocument(doc.id)}
+                    onClick={() => void deleteDocument(doc.id)}
                     aria-label={`Delete ${doc.fileName}`}
                     className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-md border border-[var(--dm-border)] text-zinc-500 hover:text-red-600 dark:hover:text-red-400 cursor-pointer shrink-0"
                   >
@@ -600,10 +673,17 @@ export function DocumentLibraryView() {
                   >
                     <td className="py-2.5 px-3.5 xl:px-4 max-w-0 w-full">
                       <div className="flex items-start gap-2.5 min-w-0">
-                        <FileText
-                          className="h-4 w-4 text-zinc-400 dark:text-zinc-500 shrink-0 mt-0.5"
-                          aria-hidden="true"
-                        />
+                        {doc.mimeType === 'image/png' || doc.mimeType === 'image/jpeg' ? (
+                          <ImageIcon
+                            className="h-4 w-4 text-zinc-400 dark:text-zinc-500 shrink-0 mt-0.5"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <FileText
+                            className="h-4 w-4 text-zinc-400 dark:text-zinc-500 shrink-0 mt-0.5"
+                            aria-hidden="true"
+                          />
+                        )}
                         <div className="min-w-0 flex-1">
                           <Link
                             href={`/documents/${doc.id}`}
@@ -617,18 +697,28 @@ export function DocumentLibraryView() {
                               {' '}
                               · {doc.category} · {formatShortDate(doc.uploadedAt)}
                             </span>
-                            {doc.requiresOcr && (
+                            {doc.requiresOcr && doc.status !== 'ready' && (
                               <span className="font-sans text-amber-700 dark:text-amber-400">
                                 {' '}
-                                · OCR required
+                                ·{' '}
+                                {doc.ocrPagesTotal
+                                  ? `OCR ${doc.ocrPagesCompleted ?? 0}/${doc.ocrPagesTotal} pp.`
+                                  : 'OCR required'}
+                              </span>
+                            )}
+                            {doc.ocrStatus === 'completed' && doc.status === 'ready' && (
+                              <span className="font-sans text-emerald-700 dark:text-emerald-400">
+                                {' '}
+                                · OCR text ready
                               </span>
                             )}
                           </span>
-                          {doc.status === 'failed' && (doc.errorMessage || doc.processingStageLabel) && (
-                            <span className="block truncate text-xs text-red-700 dark:text-red-400 mt-0.5">
-                              {doc.errorMessage ?? doc.processingStageLabel}
-                            </span>
-                          )}
+                          {isFailedStatus(doc.status) &&
+                            (doc.errorMessage || doc.ocrErrorMessage || doc.processingStageLabel) && (
+                              <span className="block truncate text-xs text-red-700 dark:text-red-400 mt-0.5">
+                                {doc.errorMessage ?? doc.ocrErrorMessage ?? doc.processingStageLabel}
+                              </span>
+                            )}
                           {isProcessingStatus(doc.status) && doc.processingStageLabel && (
                             <span className="block truncate text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
                               {doc.processingStageLabel}
@@ -702,10 +792,41 @@ export function DocumentLibraryView() {
                           }
                           return null;
                         })()}
+                        {doc.status === 'ocr_processing' ? (
+                          <button
+                            type="button"
+                            onClick={() => void cancelDocumentOcr(doc.id)}
+                            aria-label={`Cancel OCR for ${doc.fileName}`}
+                            className="inline-flex min-h-[36px] xl:min-h-[32px] items-center gap-1 rounded-md border border-red-600/30 px-2.5 text-xs font-medium text-red-700 dark:text-red-300 hover:bg-red-500/10 transition-colors cursor-pointer"
+                          >
+                            <Square className="h-3 w-3" aria-hidden="true" />
+                            <span>Cancel OCR</span>
+                          </button>
+                        ) : doc.status === 'ocr_required' && backendMode ? (
+                          <button
+                            type="button"
+                            onClick={() => void runDocumentOcr(doc.id)}
+                            aria-label={`Run OCR for ${doc.fileName}`}
+                            className="inline-flex min-h-[36px] xl:min-h-[32px] items-center gap-1 rounded-md border border-amber-600/35 bg-amber-500/10 px-2.5 text-xs font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-500/20 transition-colors cursor-pointer"
+                          >
+                            <ScanText className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Run OCR</span>
+                          </button>
+                        ) : doc.status === 'ocr_failed' && backendMode ? (
+                          <button
+                            type="button"
+                            onClick={() => void runDocumentOcr(doc.id, { retryFailedOnly: true })}
+                            aria-label={`Retry failed OCR pages for ${doc.fileName}`}
+                            className="inline-flex min-h-[36px] xl:min-h-[32px] items-center gap-1 rounded-md border border-red-600/30 px-2.5 text-xs font-medium text-red-700 dark:text-red-300 hover:bg-red-500/10 transition-colors cursor-pointer"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Retry OCR</span>
+                          </button>
+                        ) : null}
                         {doc.status === 'failed' ? (
                           <button
                             type="button"
-                            onClick={() => retryDocumentProcessing(doc.id)}
+                            onClick={() => void retryDocumentProcessing(doc.id)}
                             aria-label={`Retry processing ${doc.fileName}`}
                             className="inline-flex min-h-[36px] xl:min-h-[32px] items-center gap-1 rounded-md border border-[var(--dm-border)] px-2.5 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-[var(--dm-bg-elevated)] transition-colors cursor-pointer"
                           >
@@ -733,7 +854,7 @@ export function DocumentLibraryView() {
                         </button>
                         <button
                           type="button"
-                          onClick={() => deleteDocument(doc.id)}
+                          onClick={() => void deleteDocument(doc.id)}
                           aria-label={`Delete ${doc.fileName}`}
                           className="inline-flex min-h-[36px] min-w-[36px] xl:min-h-[32px] xl:min-w-[32px] items-center justify-center rounded-md text-zinc-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-500/10 transition-colors cursor-pointer"
                         >

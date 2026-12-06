@@ -56,7 +56,7 @@ export async function GET(
     return new NextResponse(Buffer.from(bytes), {
       status: 200,
       headers: {
-        'Content-Type': 'application/pdf',
+        'Content-Type': found.document.mimeType || 'application/pdf',
         'Content-Length': String(bytes.byteLength),
         'Content-Disposition': `inline; filename="${safeName}"`,
         'Cache-Control': 'private, no-store',

@@ -9,6 +9,7 @@ import { useWorkspace } from '@/context/WorkspaceContext';
 import { PageHeader } from '@/components/common/PageHeader';
 import { ChatProviderSection } from '@/components/settings/ChatProviderSection';
 import { EmbeddingProviderSection } from '@/components/settings/EmbeddingProviderSection';
+import { OcrProviderSection } from '@/components/settings/OcrProviderSection';
 import {
   buttonClasses,
   INPUT_CONTROL_CLASS,
@@ -458,6 +459,7 @@ export function SettingsView() {
 
       <EmbeddingProviderSection />
       <ChatProviderSection />
+      <OcrProviderSection />
     </div>
   );
 }

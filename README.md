@@ -165,6 +165,17 @@ The bucket remains **private** by default. Authenticated users only access PDFs 
 | `CHAT_TEMPERATURE` | Optional | `0.2` | Sampling temperature (`0`–`2`) |
 | `CHAT_CUSTOM_HEADERS` | Optional | — | JSON object of extra HTTP headers for global chat provider |
 | `CHAT_PROVIDER_OPTIONS` | Optional | — | JSON object of adapter-specific chat options (e.g. `extraBody`, `responseTextPath`) |
+| `OCR_ALLOW_PERSONAL_PROVIDERS` | Optional | `true` | Allow users to configure personal online OCR API keys in `/settings#ocr-providers` |
+| `OCR_PROVIDER` | Optional | `http` or `openai-compatible` | Global admin online OCR adapter ID |
+| `OCR_BASE_URL` | Optional | `https://api.mistral.ai/v1` | Global HTTPS cloud OCR endpoint base URL |
+| `OCR_ENDPOINT_PATH` | Optional | `/ocr` | Endpoint path appended to `OCR_BASE_URL` |
+| `OCR_API_KEY` | Optional | — | Global online OCR provider API key (BYO key) |
+| `OCR_MODEL` | Optional | `mistral-ocr-latest` | OCR or vision model identifier |
+| `OCR_TIMEOUT` | Optional | `45000` | Per-page OCR timeout in milliseconds (`1000`–`180000`) |
+| `OCR_MAX_RETRIES` | Optional | `2` | Retry count for transient HTTP `429`/`5xx`/network failures (`0`–`5`) |
+| `OCR_MAX_PAGES` | Optional | `100` | Maximum allowed pages per document (`1`–`500`) |
+| `OCR_MAX_FILE_SIZE_BYTES` | Optional | `26214400` | Maximum upload size in bytes (`25 MB` default) |
+| `OCR_MIN_NATIVE_PAGE_CHARS` | Optional | `25` | Minimum meaningful characters before treating a PDF page as needing OCR |
 
 ---
 
@@ -376,4 +387,41 @@ This adds the `chat_providers` table with AES-256-GCM encrypted API keys/custom 
 4. **SSE Streaming & Atomic Persistence**: Streams incremental token deltas over Server-Sent Events (`meta` -> `delta` -> `done`), supports client-side abort (`Stop` button -> `AbortController` -> `STREAM_INTERRUPTED`), and atomically persists completed user/assistant turns and `SourceCitation[]` page links to PostgreSQL (`conversations` + `chat_messages`). Aborted or errored streams are never persisted as false completed answers.
 5. **Interactive Citations & Safe Markdown**: Assistant replies render via an XSS-safe pure-React Markdown renderer (`src/components/chat/MarkdownRenderer.tsx`) with clickable `[1]` badges and source cards that jump directly to `/documents/[id]?page=N` or scroll/switch pages inline in split PDF view.
 
+---
+
+## Phase 8 — Production OCR, Scanned PDF Processing & Image Text Extraction
+
+### Native-First Document Handling & Supported Formats
+
+DocMind AI supports **PDFs (`.pdf`)**, **PNG images (`.png`)**, and **JPEG images (`.jpg`, `.jpeg`)** with strict magic-byte validation (`%PDF-`, PNG signature, JPEG SOI header):
+- **Native Text PDFs**: Extracted directly on the client via PDF.js without invoking OCR (`ocrStatus: 'not_required'`).
+- **Scanned PDFs**: Pages below `OCR_MIN_NATIVE_PAGE_CHARS` (`25` meaningful Unicode characters by default) are flagged `ocr_required`, stored privately in RustFS/S3, and withheld from RAG embeddings until OCR finishes.
+- **Mixed PDFs (Native + Scanned Pages)**: Native pages keep their PDF.js text untouched (`extractionSource: 'native'`); only scanned pages are rendered sequentially (one canvas at a time, immediately disposed) or processed via direct-PDF OCR and merged back in exact page order.
+- **Direct Images (`PNG` / `JPEG`)**: Uploaded directly to private S3 storage, processed via your configured online OCR provider, and viewable side-by-side (`Original Image` vs `OCR Text`) with Page `1` citations.
+
+### Online-Only & Bring Your Own OCR Provider Policy
+
+Like embeddings and chat LLMs, OCR providers in DocMind AI are **strictly independent**, **online-only**, and **Bring Your Own API Key**:
+- Configured in `/settings#ocr-providers` (`ocr_providers` table with AES-256-GCM encrypted API keys & headers) or globally via `OCR_*` variables in `.env.local` (`Personal > Global`).
+- Local inference binaries and loopback/private targets (`localhost`, `127.0.0.1`, RFC1918, `169.254.x.x`, `tesseract-local`, `paddleocr-local`, `ollama`) and insecure `http://` endpoints are blocked.
+- Supports **Mistral OCR** (`http` + `requestFormat: "mistral_ocr"`, direct multi-page PDF + image support), **OCR.space** (`http` + `requestFormat: "ocrspace_multipart"`), **OpenAI / OpenRouter Vision OCR** (`openai-compatible`), and **Custom HTTPS OCR Endpoints** (`http` multipart/JSON with configurable auth headers & `responseTextPath`).
+
+### Database Migration (`0003_phase8_ocr.sql`)
+
+Apply the Phase 8 migration before starting the app against PostgreSQL:
+
+```bash
+npm run db:migrate
+```
+
+This adds:
+- `ocr_providers` (per-user encrypted BYO OCR provider credentials and connectivity diagnostics)
+- `document_ocr_jobs` (resumable job tracking, per-page targets, and cancellation support)
+- OCR metadata columns on `documents` and per-page `extraction_source` / `ocr_status` / `ocr_error` columns on `document_pages`.
+
+### Resumable Execution, Security & Citation Traceability
+
+- **Per-Page Checkpoints & Targeted Retries**: Each page result persists immediately in PostgreSQL (`savePageOcrResult`). Failed or interrupted runs mark the document `ocr_failed` and allow retrying only failed/pending pages (`retryFailedOnly: true`) without re-processing completed or native pages.
+- **Prompt-Injection Defense**: OCR-extracted text passes through normalization and `sanitizeUntrustedDocumentText` before chunking, embedding, and prompt assembly.
+- **OCR Source Attribution**: Semantic retrieval (`src/lib/rag/search.ts`) joins `document_pages.extraction_source` so citations from OCR'd pages and images preserve exact page numbers and surface `[OCR]` tags in chat and the reader.
 

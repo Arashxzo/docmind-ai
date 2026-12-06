@@ -15,7 +15,9 @@ import {
   Loader2,
   MessageSquare,
   RotateCcw,
+  ScanText,
   Send,
+  Settings,
   Square,
   ZoomIn,
   ZoomOut,
@@ -38,6 +40,8 @@ export function DocumentViewerView({ documentId }: { documentId: string }) {
     loadingConversationId,
     getDocumentBlob,
     retryDocumentProcessing,
+    runDocumentOcr,
+    cancelDocumentOcr,
     createConversation,
     sendMessage,
     stopGeneration,
@@ -148,6 +152,8 @@ export function DocumentViewerView({ documentId }: { documentId: string }) {
     );
   }
 
+  const isImageDocument =
+    document.mimeType === 'image/png' || document.mimeType === 'image/jpeg';
   const totalPages = Math.max(1, document.pageCount);
   const allHighlights = document.pages.flatMap((page) => page.highlights ?? []);
   const currentSection = document.pages.find((p) => p.pageNumber === currentPage) ?? null;
@@ -334,16 +340,38 @@ export function DocumentViewerView({ documentId }: { documentId: string }) {
             </dd>
           </div>
           <div className="flex items-center justify-between gap-4 px-4 py-2.5">
-            <dt className="text-zinc-500 dark:text-zinc-400">Text Layer</dt>
+            <dt className="text-zinc-500 dark:text-zinc-400">Format</dt>
+            <dd className="font-mono-tabular text-zinc-900 dark:text-zinc-100">
+              {document.mimeType === 'image/png'
+                ? 'PNG Image'
+                : document.mimeType === 'image/jpeg'
+                  ? 'JPEG Image'
+                  : 'PDF Document'}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-4 px-4 py-2.5">
+            <dt className="text-zinc-500 dark:text-zinc-400">Extraction / OCR</dt>
             <dd className="text-zinc-900 dark:text-zinc-100">
-              {document.requiresOcr ? (
+              {document.status === 'ocr_failed' ? (
+                <span className="text-red-700 dark:text-red-400 font-medium">
+                  OCR failed ({document.ocrPagesCompleted ?? 0}/{document.ocrPagesTotal ?? document.ocrRequiredPages?.length ?? 1})
+                </span>
+              ) : document.status === 'ocr_processing' ? (
+                <span className="text-amber-700 dark:text-amber-400 font-medium">
+                  Running OCR ({document.ocrPagesCompleted ?? 0}/{document.ocrPagesTotal ?? document.ocrRequiredPages?.length ?? 1})
+                </span>
+              ) : document.requiresOcr && document.status !== 'ready' ? (
                 <span className="text-amber-700 dark:text-amber-400 font-medium">
                   OCR required
+                </span>
+              ) : document.ocrStatus === 'completed' ? (
+                <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                  OCR completed ({document.ocrPagesCompleted ?? document.ocrPagesTotal ?? 1} pp.)
                 </span>
               ) : document.isSeedFixture ? (
                 'Sample fixture'
               ) : (
-                'Extracted'
+                'Native PDF text'
               )}
             </dd>
           </div>
@@ -466,7 +494,10 @@ export function DocumentViewerView({ documentId }: { documentId: string }) {
                       onClick={() => handleCitationNavigate(cit)}
                       className="inline-flex min-h-[44px] sm:min-h-[32px] items-center gap-1 rounded border border-[var(--dm-border)] bg-[var(--dm-bg-elevated)] px-2.5 py-1 text-[11px] font-mono-tabular text-amber-800 dark:text-amber-300 hover:border-amber-600/40 cursor-pointer"
                     >
-                      <span>[{idx + 1}] p.{cit.pageNumber}</span>
+                      <span>
+                        [{idx + 1}] p.{cit.pageNumber}
+                        {cit.extractionSource === 'ocr' ? ' · OCR' : ''}
+                      </span>
                     </button>
                   ))}
                 </div>
@@ -650,13 +681,13 @@ export function DocumentViewerView({ documentId }: { documentId: string }) {
             mobilePanel === 'reader' ? 'block' : 'hidden lg:block'
           }`}
         >
-          {/* Mode bar when PDF binary is stored in IndexedDB */}
+          {/* Mode bar when binary is stored in S3 or IndexedDB */}
           {blobStatus === 'ready' && blobUrl && (
             <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-b border-[var(--dm-border)] bg-[var(--dm-bg-elevated)]/65">
               <span className="text-xs text-zinc-600 dark:text-zinc-400 truncate">
                 {backendMode
-                  ? 'Stored PDF binary loaded from S3 object storage'
-                  : 'Stored PDF binary loaded from IndexedDB'}
+                  ? `Stored ${isImageDocument ? 'image' : 'PDF binary'} loaded from S3 object storage`
+                  : `Stored ${isImageDocument ? 'image' : 'PDF binary'} loaded from IndexedDB`}
               </span>
               <div className="inline-flex items-center gap-1 rounded bg-[var(--dm-bg-surface)] p-0.5 border border-[var(--dm-border)] shrink-0">
                 <button
@@ -668,7 +699,7 @@ export function DocumentViewerView({ documentId }: { documentId: string }) {
                       : 'text-zinc-600 dark:text-zinc-400'
                   }`}
                 >
-                  Page Text
+                  {isImageDocument ? 'OCR Text' : 'Page Text'}
                 </button>
                 <button
                   type="button"
@@ -679,7 +710,7 @@ export function DocumentViewerView({ documentId }: { documentId: string }) {
                       : 'text-zinc-600 dark:text-zinc-400'
                   }`}
                 >
-                  Native PDF
+                  {isImageDocument ? 'Original Image' : 'Native PDF'}
                 </button>
               </div>
             </div>
@@ -690,8 +721,8 @@ export function DocumentViewerView({ documentId }: { documentId: string }) {
               <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
               <span>
                 {backendMode
-                  ? 'Loading PDF from object storage...'
-                  : 'Loading stored PDF from IndexedDB...'}
+                  ? 'Loading document file from object storage...'
+                  : 'Loading stored file from IndexedDB...'}
               </span>
             </div>
           )}
@@ -700,24 +731,35 @@ export function DocumentViewerView({ documentId }: { documentId: string }) {
             <div className="flex items-center gap-2 px-4 py-2.5 text-xs text-red-700 dark:text-red-300 border-b border-[var(--dm-border)] bg-red-500/10">
               <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
               <span>
-                Unable to load the stored PDF binary. Extracted page text remains viewable below.
+                Unable to load the stored source binary. Extracted page text remains viewable below.
               </span>
             </div>
           )}
 
           {blobUrl && previewMode === 'native' ? (
-            <div className="h-[520px] sm:h-[660px] w-full bg-zinc-950">
-              <object
-                key={`${blobUrl}-${currentPage}`}
-                data={`${blobUrl}#page=${currentPage}`}
-                type="application/pdf"
-                className="h-full w-full"
-              >
-                <div className="p-6 text-center text-sm text-zinc-400">
-                  Browser PDF viewer unavailable. Switch to &ldquo;Page Text&rdquo; view above.
-                </div>
-              </object>
-            </div>
+            isImageDocument ? (
+              <div className="min-h-[420px] sm:min-h-[600px] w-full bg-zinc-950 p-4 sm:p-6 flex items-center justify-center">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={blobUrl}
+                  alt={document.fileName}
+                  className="max-h-[620px] w-auto max-w-full object-contain rounded border border-zinc-800"
+                />
+              </div>
+            ) : (
+              <div className="h-[520px] sm:h-[660px] w-full bg-zinc-950">
+                <object
+                  key={`${blobUrl}-${currentPage}`}
+                  data={`${blobUrl}#page=${currentPage}`}
+                  type="application/pdf"
+                  className="h-full w-full"
+                >
+                  <div className="p-6 text-center text-sm text-zinc-400">
+                    Browser PDF viewer unavailable. Switch to &ldquo;Page Text&rdquo; view above.
+                  </div>
+                </object>
+              </div>
+            )
           ) : (
             <div className="p-3 sm:p-8 bg-[var(--dm-bg-elevated)]/55 min-h-[480px] sm:min-h-[600px] flex justify-center">
               <article
@@ -728,12 +770,27 @@ export function DocumentViewerView({ documentId }: { documentId: string }) {
               >
                 <div className="flex items-center justify-between gap-2 border-b border-[var(--dm-border)] pb-3 text-xs text-zinc-500 dark:text-zinc-400">
                   <span className="truncate font-medium">{document.fileName}</span>
-                  <span className="font-mono-tabular shrink-0">
-                    Page {currentPage} of {totalPages}
-                  </span>
+                  <div className="inline-flex items-center gap-2 shrink-0 font-mono-tabular">
+                    {currentSection?.ocrStatus === 'completed' ||
+                    currentSection?.extractionSource === 'ocr' ? (
+                      <span className="text-amber-700 dark:text-amber-400 font-medium">OCR</span>
+                    ) : currentSection?.ocrStatus === 'failed' ? (
+                      <span className="text-red-700 dark:text-red-400 font-medium">OCR Failed</span>
+                    ) : currentSection?.ocrStatus === 'pending' ||
+                      currentSection?.ocrStatus === 'processing' ? (
+                      <span className="text-amber-700 dark:text-amber-400 font-medium">
+                        OCR Pending
+                      </span>
+                    ) : currentSection?.extractionSource === 'native' ? (
+                      <span>Native PDF</span>
+                    ) : null}
+                    <span>
+                      Page {currentPage} of {totalPages}
+                    </span>
+                  </div>
                 </div>
 
-                {/* Processing / Failure / OCR-required alerts */}
+                {/* Processing / Failure / OCR Control Banners */}
                 {document.status === 'failed' && (
                   <div
                     role="alert"
@@ -742,11 +799,11 @@ export function DocumentViewerView({ documentId }: { documentId: string }) {
                     <div className="flex items-start gap-2.5">
                       <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
                       <div className="space-y-1">
-                        <div className="font-medium">PDF extraction failed</div>
+                        <div className="font-medium">Document extraction failed</div>
                         <p className="leading-relaxed">
                           {document.errorMessage ??
                             document.processingStageLabel ??
-                            'Unable to extract text from this PDF.'}
+                            'Unable to extract text from this document.'}
                         </p>
                       </div>
                     </div>
@@ -761,40 +818,147 @@ export function DocumentViewerView({ documentId }: { documentId: string }) {
                   </div>
                 )}
 
-                {isProcessingStatus(document.status) && !document.isSeedFixture && (
-                  <div className="rounded-md border border-amber-600/25 bg-amber-500/10 p-4 flex items-center gap-2.5 text-xs text-amber-800 dark:text-amber-300">
-                    <Loader2 className="h-4 w-4 animate-spin shrink-0" aria-hidden="true" />
-                    <span>
-                      {document.processingStageLabel ?? 'Extracting PDF pages...'}
-                    </span>
-                  </div>
-                )}
-
-                {document.status === 'ready' && document.requiresOcr && (
+                {document.status === 'ocr_failed' && (
                   <div
-                    role="status"
-                    className="rounded-md border border-amber-600/25 bg-amber-500/10 p-4 space-y-2 text-xs text-amber-900 dark:text-amber-200"
+                    role="alert"
+                    className="rounded-md border border-red-600/25 bg-red-500/10 p-4 space-y-3 text-xs text-red-800 dark:text-red-200"
                   >
                     <div className="flex items-start gap-2.5">
-                      <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-700 dark:text-amber-400" aria-hidden="true" />
+                      <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
                       <div className="space-y-1">
                         <div className="font-medium">
-                          No extractable text layer detected (OCR required)
+                          OCR failed or partially completed (
+                          {document.ocrPagesCompleted ?? 0}/
+                          {document.ocrPagesTotal ??
+                            document.ocrRequiredPages?.length ??
+                            totalPages}{' '}
+                          pages)
                         </div>
-                        <p className="leading-relaxed text-amber-800/90 dark:text-amber-200/90">
-                          This PDF appears to consist of scanned page images or vector outlines without embedded text. OCR is not performed automatically in browser mode.
+                        <p className="leading-relaxed">
+                          {document.ocrErrorMessage ??
+                            document.errorMessage ??
+                            'One or more pages failed OCR extraction. Retry only the failed pages without repeating succeeded pages.'}
                         </p>
                       </div>
                     </div>
-                    {blobUrl && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {backendMode && (
+                        <button
+                          type="button"
+                          onClick={() => void runDocumentOcr(document.id, { retryFailedOnly: true })}
+                          className={buttonClasses('primary', 'sm')}
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Retry Failed Pages</span>
+                        </button>
+                      )}
+                      {backendMode && (
+                        <Link
+                          href="/settings#ocr-providers"
+                          className={buttonClasses('secondary', 'sm')}
+                        >
+                          <Settings className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>OCR Settings</span>
+                        </Link>
+                      )}
+                      {blobUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setPreviewMode('native')}
+                          className={buttonClasses('secondary', 'sm')}
+                        >
+                          <span>{isImageDocument ? 'View Original Image' : 'View Native PDF'}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {isProcessingStatus(document.status) && !document.isSeedFixture && (
+                  <div className="rounded-md border border-amber-600/25 bg-amber-500/10 p-4 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-800 dark:text-amber-300">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Loader2 className="h-4 w-4 animate-spin shrink-0" aria-hidden="true" />
+                      <span>
+                        {document.processingStageLabel ?? 'Processing document pages...'}
+                        {document.status === 'ocr_processing' && document.ocrPagesTotal
+                          ? ` (${document.ocrPagesCompleted ?? 0}/${document.ocrPagesTotal} pages)`
+                          : ''}
+                      </span>
+                    </div>
+                    {document.status === 'ocr_processing' && (
                       <button
                         type="button"
-                        onClick={() => setPreviewMode('native')}
-                        className={buttonClasses('secondary', 'sm')}
+                        onClick={() => void cancelDocumentOcr(document.id)}
+                        className={buttonClasses('secondary', 'sm', 'text-red-700 dark:text-red-300')}
                       >
-                        View Native PDF Pages
+                        <Square className="h-3 w-3" aria-hidden="true" />
+                        <span>Cancel OCR</span>
                       </button>
                     )}
+                  </div>
+                )}
+
+                {document.status === 'ocr_required' && (
+                  <div
+                    role="status"
+                    className="rounded-md border border-amber-600/25 bg-amber-500/10 p-4 space-y-3 text-xs text-amber-900 dark:text-amber-200"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <ScanText
+                        className="h-4 w-4 shrink-0 mt-0.5 text-amber-700 dark:text-amber-400"
+                        aria-hidden="true"
+                      />
+                      <div className="space-y-1">
+                        <div className="font-medium">
+                          {isImageDocument
+                            ? 'Image uploaded — ready for cloud OCR extraction'
+                            : 'Scanned or low-text PDF pages detected — OCR required'}
+                        </div>
+                        <p className="leading-relaxed text-amber-800/90 dark:text-amber-200/90">
+                          {isImageDocument
+                            ? 'Run OCR with your configured online OCR provider to extract text, generate embeddings, and cite this image in research chat.'
+                            : backendMode
+                              ? `Pages needing OCR: ${
+                                  document.ocrRequiredPages && document.ocrRequiredPages.length > 0
+                                    ? document.ocrRequiredPages.join(', ')
+                                    : `1–${totalPages}`
+                                }. Native PDF pages with embedded text are preserved automatically without redundant OCR.`
+                              : 'This PDF contains scanned pages without an embedded text layer. Connect the self-hosted backend and an online OCR provider in Settings to run OCR.'}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {backendMode && (
+                        <button
+                          type="button"
+                          onClick={() => void runDocumentOcr(document.id)}
+                          className={buttonClasses('primary', 'sm')}
+                        >
+                          <ScanText className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Run OCR</span>
+                        </button>
+                      )}
+                      {backendMode && (
+                        <Link
+                          href="/settings#ocr-providers"
+                          className={buttonClasses('secondary', 'sm')}
+                        >
+                          <Settings className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>OCR Settings</span>
+                        </Link>
+                      )}
+                      {blobUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setPreviewMode('native')}
+                          className={buttonClasses('secondary', 'sm')}
+                        >
+                          <span>
+                            {isImageDocument ? 'View Original Image' : 'View Native PDF Pages'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
 
@@ -807,9 +971,11 @@ export function DocumentViewerView({ documentId }: { documentId: string }) {
                   {currentSection ? (
                     currentSection.isEmpty || currentSection.content.trim().length === 0 ? (
                       <p className="text-sm italic text-zinc-500 dark:text-zinc-400 leading-relaxed">
-                        {document.requiresOcr
-                          ? `Page ${currentPage} contains no embedded text layer.`
-                          : `Page ${currentPage} has no extractable text content.`}
+                        {currentSection.ocrError
+                          ? `Page ${currentPage} OCR failed: ${currentSection.ocrError}`
+                          : document.requiresOcr
+                            ? `Page ${currentPage} has no extracted text yet.`
+                            : `Page ${currentPage} has no extractable text content.`}
                       </p>
                     ) : (
                       <div className="leading-relaxed text-zinc-700 dark:text-zinc-300 break-words whitespace-pre-wrap">

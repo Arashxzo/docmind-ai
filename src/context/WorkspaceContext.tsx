@@ -15,7 +15,7 @@ import {
   SEED_DOCUMENTS,
 } from '@/data/seed';
 import { authClient } from '@/lib/auth/client';
-import type { BackendReadiness } from '@/lib/config/env';
+import type { BackendReadiness, OcrLimitsConfig } from '@/lib/config/env';
 import { computeWorkspaceMetrics, type WorkspaceMetrics } from '@/lib/metrics';
 import {
   createInitialUploadDocument,
@@ -24,6 +24,7 @@ import {
   processRemotePdfDocumentPipeline,
   retryRemotePdfDocumentPipeline,
   retryStoredPdfDocumentPipeline,
+  runRemoteDocumentOcrPipeline,
 } from '@/lib/pdf/processor';
 import { DEFAULT_MAX_PDF_SIZE_BYTES, sanitizePdfError } from '@/lib/pdf/validation';
 import { indexedDbDocumentRepo } from '@/lib/repositories/indexedDbRepository';
@@ -60,6 +61,8 @@ export interface SessionUserInfo {
 
 export type AuthStatus = 'loading' | 'authenticated' | 'unauthenticated' | 'local_fallback';
 
+export type SystemReadinessPayload = BackendReadiness & { limits?: OcrLimitsConfig };
+
 interface WorkspaceContextValue {
   documents: PdfDocument[];
   conversations: Conversation[];
@@ -67,10 +70,11 @@ interface WorkspaceContextValue {
   metrics: WorkspaceMetrics;
   isHydrated: boolean;
   backendMode: boolean;
-  backendReadiness: BackendReadiness | null;
+  backendReadiness: SystemReadinessPayload | null;
   authStatus: AuthStatus;
   currentUser: SessionUserInfo | null;
   maxUploadSizeBytes: number;
+  maxOcrPages: number;
   storageError: string | null;
   dismissStorageError: () => void;
   isUploadModalOpen: boolean;
@@ -81,6 +85,8 @@ interface WorkspaceContextValue {
   signOut: () => Promise<void>;
   uploadPdfFiles: (files: File[], category: string) => Promise<UploadResult>;
   retryDocumentProcessing: (id: string) => Promise<void>;
+  runDocumentOcr: (id: string, options?: { retryFailedOnly?: boolean }) => Promise<void>;
+  cancelDocumentOcr: (id: string) => Promise<void>;
   deleteDocument: (id: string) => Promise<void>;
   clearAllDocuments: () => Promise<void>;
   restoreSeedWorkspace: () => Promise<void>;
@@ -111,7 +117,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [settings, setSettings] = useState<WorkspaceSettings>(DEFAULT_WORKSPACE_SETTINGS);
   const [isHydrated, setIsHydrated] = useState(false);
   const [backendMode, setBackendMode] = useState(false);
-  const [backendReadiness, setBackendReadiness] = useState<BackendReadiness | null>(null);
+  const [backendReadiness, setBackendReadiness] = useState<SystemReadinessPayload | null>(null);
   const [authStatus, setAuthStatus] = useState<AuthStatus>('loading');
   const [currentUser, setCurrentUser] = useState<SessionUserInfo | null>(null);
   const [storageError, setStorageError] = useState<string | null>(null);
@@ -312,7 +318,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     let active = true;
     try {
       const statusRes = await fetch('/api/system/status', { cache: 'no-store' });
-      const readiness = (await statusRes.json().catch(() => null)) as BackendReadiness | null;
+      const readiness = (await statusRes.json().catch(() => null)) as SystemReadinessPayload | null;
       const isConfigured = Boolean(readiness?.backendConfigured);
 
       setBackendReadiness(readiness);
@@ -337,7 +343,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     async function init() {
       try {
         const statusRes = await fetch('/api/system/status', { cache: 'no-store' });
-        const readiness = (await statusRes.json().catch(() => null)) as BackendReadiness | null;
+        const readiness = (await statusRes.json().catch(() => null)) as SystemReadinessPayload | null;
         if (!active) return;
 
         const isConfigured = Boolean(readiness?.backendConfigured);
@@ -428,12 +434,17 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const maxUploadSizeBytes =
+    backendReadiness?.limits?.maxFileSizeBytes ?? DEFAULT_MAX_PDF_SIZE_BYTES;
+  const maxOcrPages = backendReadiness?.limits?.maxPagesPerDocument ?? 100;
+  const minNativePageChars = backendReadiness?.limits?.minNativePageChars ?? 25;
+
   const uploadPdfFiles = useCallback(
     async (files: File[], category: string): Promise<UploadResult> => {
       const precheck = await precheckPdfUploadFiles(
         files,
         documentsRef.current,
-        DEFAULT_MAX_PDF_SIZE_BYTES,
+        maxUploadSizeBytes,
       );
 
       if (precheck.acceptedFiles.length === 0) {
@@ -451,6 +462,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           file: item.file,
           category,
           contentHash: item.contentHash,
+          mimeType: item.mimeType,
         });
         return {
           ...item,
@@ -472,6 +484,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
                 document: entry.doc,
                 file: entry.file,
                 buffer: entry.buffer,
+                maxPages: maxOcrPages,
+                minNativePageChars,
                 signal: controller.signal,
                 onUpdate: applyDocumentPatch,
               });
@@ -480,6 +494,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
                 document: entry.doc,
                 blob: entry.file,
                 buffer: entry.buffer,
+                maxPages: maxOcrPages,
+                minNativePageChars,
                 signal: controller.signal,
                 onUpdate: applyDocumentPatch,
               });
@@ -496,7 +512,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         duplicates: precheck.duplicates,
       };
     },
-    [applyDocumentPatch],
+    [applyDocumentPatch, maxOcrPages, maxUploadSizeBytes, minNativePageChars],
   );
 
   const retryDocumentProcessing = useCallback(
@@ -516,18 +532,75 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         if (backendModeRef.current) {
           await retryRemotePdfDocumentPipeline({
             document: target,
+            maxPages: maxOcrPages,
+            minNativePageChars,
             signal: controller.signal,
             onUpdate: applyDocumentPatch,
           });
         } else {
           await retryStoredPdfDocumentPipeline({
             document: target,
+            maxPages: maxOcrPages,
+            minNativePageChars,
             signal: controller.signal,
             onUpdate: applyDocumentPatch,
           });
         }
       } finally {
         abortControllersRef.current.delete(id);
+      }
+    },
+    [applyDocumentPatch, maxOcrPages, minNativePageChars],
+  );
+
+  const runDocumentOcr = useCallback(
+    async (id: string, options?: { retryFailedOnly?: boolean }) => {
+      const target = documentsRef.current.find((d) => d.id === id);
+      if (!target) return;
+      if (!backendModeRef.current) {
+        applyDocumentPatch(id, {
+          processingStageLabel:
+            'Cloud OCR requires PostgreSQL + RustFS backend and an online OCR provider in Settings.',
+        });
+        return;
+      }
+
+      if (abortControllersRef.current.has(id)) {
+        return;
+      }
+
+      const controller = new AbortController();
+      abortControllersRef.current.set(id, controller);
+      try {
+        await runRemoteDocumentOcrPipeline({
+          document: target,
+          retryFailedOnly: options?.retryFailedOnly,
+          signal: controller.signal,
+          onUpdate: applyDocumentPatch,
+        });
+      } finally {
+        abortControllersRef.current.delete(id);
+      }
+    },
+    [applyDocumentPatch],
+  );
+
+  const cancelDocumentOcr = useCallback(
+    async (id: string) => {
+      const controller = abortControllersRef.current.get(id);
+      if (controller) {
+        controller.abort();
+        abortControllersRef.current.delete(id);
+      }
+      if (!backendModeRef.current) return;
+      const res = await fetch(`/api/documents/${encodeURIComponent(id)}/ocr`, {
+        method: 'DELETE',
+      }).catch(() => null);
+      if (res?.ok) {
+        const data = (await res.json().catch(() => null)) as { document?: PdfDocument } | null;
+        if (data?.document) {
+          applyDocumentPatch(id, data.document);
+        }
       }
     },
     [applyDocumentPatch],
@@ -1148,7 +1221,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     backendReadiness,
     authStatus,
     currentUser,
-    maxUploadSizeBytes: DEFAULT_MAX_PDF_SIZE_BYTES,
+    maxUploadSizeBytes,
+    maxOcrPages,
     storageError,
     dismissStorageError,
     isUploadModalOpen,
@@ -1159,6 +1233,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     signOut,
     uploadPdfFiles,
     retryDocumentProcessing,
+    runDocumentOcr,
+    cancelDocumentOcr,
     deleteDocument,
     clearAllDocuments,
     restoreSeedWorkspace,

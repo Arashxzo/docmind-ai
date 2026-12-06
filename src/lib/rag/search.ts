@@ -27,6 +27,7 @@ export interface SemanticSearchMatch {
   pageNumber: number;
   chunkIndex: number;
   content: string;
+  extractionSource?: 'native' | 'ocr';
   similarity: number;
   distance: number;
   providerId: string;
@@ -152,6 +153,7 @@ SELECT
   c.page_number AS "pageNumber",
   c.chunk_index AS "chunkIndex",
   c.content AS "content",
+  p.extraction_source AS "extractionSource",
   e.provider_id AS "providerId",
   e.model AS "model",
   e.dimensions AS "dimensions",
@@ -164,6 +166,10 @@ INNER JOIN document_chunks c
 INNER JOIN documents d
   ON d.id = e.document_id
   AND d.owner_user_id = e.owner_user_id
+LEFT JOIN document_pages p
+  ON p.document_id = c.document_id
+  AND p.owner_user_id = c.owner_user_id
+  AND p.page_number = c.page_number
 WHERE ${whereClauses.join('\n  AND ')}
 ORDER BY ${columnExpr} <=> $1::${paramCast} ASC
 LIMIT ${limitParam}
@@ -292,6 +298,10 @@ export async function semanticSearchDocuments(
     );
 
     const distance = Number(row.distance ?? 1);
+    const rawSource = typeof row.extractionSource === 'string' ? row.extractionSource : undefined;
+    const extractionSource: 'native' | 'ocr' | undefined =
+      rawSource === 'ocr' ? 'ocr' : rawSource === 'native' ? 'native' : undefined;
+
     return {
       chunkId: String(row.chunkId),
       documentId: String(row.documentId),
@@ -300,6 +310,7 @@ export async function semanticSearchDocuments(
       pageNumber: Number(row.pageNumber),
       chunkIndex: Number(row.chunkIndex),
       content: String(row.content),
+      ...(extractionSource ? { extractionSource } : {}),
       distance,
       similarity: distanceToCosineSimilarity(distance),
       providerId: String(row.providerId),

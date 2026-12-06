@@ -30,9 +30,13 @@ export const pgVector = customType<{ data: number[]; driverData: string }>({
 });
 import type {
   DocumentHighlight,
+  DocumentOcrStatus,
+  DocumentPageExtractionSource,
   DocumentProcessingStatus,
+  PageOcrStatus,
   PdfErrorCode,
   SourceCitation,
+  SupportedDocumentMimeType,
 } from '@/types';
 
 // ============================================================================
@@ -176,7 +180,10 @@ export const documents = pgTable(
     fileName: text('file_name').notNull(),
     fileSizeBytes: bigint('file_size_bytes', { mode: 'number' }).notNull(),
     pageCount: integer('page_count').notNull().default(0),
-    mimeType: text('mime_type').notNull().default('application/pdf'),
+    mimeType: text('mime_type')
+      .$type<SupportedDocumentMimeType>()
+      .notNull()
+      .default('application/pdf'),
     status: text('status').$type<DocumentProcessingStatus>().notNull().default('uploading'),
     uploadProgress: integer('upload_progress').notNull().default(0),
     processingStageLabel: text('processing_stage_label'),
@@ -188,6 +195,11 @@ export const documents = pgTable(
     errorCode: text('error_code').$type<PdfErrorCode>(),
     hasExtractableText: boolean('has_extractable_text').notNull().default(false),
     requiresOcr: boolean('requires_ocr').notNull().default(false),
+    ocrStatus: text('ocr_status').$type<DocumentOcrStatus>().notNull().default('not_required'),
+    ocrPagesTotal: integer('ocr_pages_total').notNull().default(0),
+    ocrPagesCompleted: integer('ocr_pages_completed').notNull().default(0),
+    ocrPagesFailed: integer('ocr_pages_failed').notNull().default(0),
+    ocrRequiredPages: jsonb('ocr_required_pages').$type<number[]>().notNull().default([]),
     contentHash: text('content_hash'),
     chunkCount: integer('chunk_count').notNull().default(0),
     extractedCharCount: integer('extracted_char_count').notNull().default(0),
@@ -217,6 +229,15 @@ export const documentPages = pgTable(
     content: text('content').notNull(),
     charCount: integer('char_count').notNull().default(0),
     isEmpty: boolean('is_empty').notNull().default(false),
+    extractionSource: text('extraction_source')
+      .$type<DocumentPageExtractionSource>()
+      .notNull()
+      .default('native'),
+    ocrStatus: text('ocr_status')
+      .$type<PageOcrStatus>()
+      .notNull()
+      .default('not_required'),
+    ocrError: text('ocr_error'),
     highlights: jsonb('highlights').$type<DocumentHighlight[]>().notNull().default([]),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -516,6 +537,83 @@ export const chatProviders = pgTable(
   (table) => [index('chat_providers_workspace_idx').on(table.workspaceId)],
 );
 
+// ============================================================================
+// Phase 8 — Online Cloud OCR Providers & Resumable Document OCR Jobs
+// ============================================================================
+
+export const ocrProviders = pgTable(
+  'ocr_providers',
+  {
+    id: text('id').primaryKey(),
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .unique()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    workspaceId: text('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    providerId: text('provider_id').notNull(),
+    displayName: text('display_name').notNull(),
+    baseUrl: text('base_url').notNull(),
+    endpointPath: text('endpoint_path').notNull().default('/ocr'),
+    encryptedApiKey: text('encrypted_api_key'),
+    apiKeyHint: text('api_key_hint'),
+    model: text('model'),
+    timeoutMs: integer('timeout_ms').notNull().default(45000),
+    maxRetries: integer('max_retries').notNull().default(2),
+    encryptedCustomHeaders: text('encrypted_custom_headers'),
+    customHeaderNames: jsonb('custom_header_names').$type<string[]>().notNull().default([]),
+    providerOptions: jsonb('provider_options')
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default({}),
+    isEnabled: boolean('is_enabled').notNull().default(true),
+    lastTestedAt: timestamp('last_tested_at', { withTimezone: true }),
+    lastTestStatus: text('last_test_status'),
+    lastTestError: text('last_test_error'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('ocr_providers_workspace_idx').on(table.workspaceId)],
+);
+
+export const documentOcrJobs = pgTable(
+  'document_ocr_jobs',
+  {
+    id: text('id').primaryKey(),
+    documentId: text('document_id')
+      .notNull()
+      .unique()
+      .references(() => documents.id, { onDelete: 'cascade' }),
+    workspaceId: text('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    providerId: text('provider_id').notNull(),
+    status: text('status')
+      .$type<'queued' | 'processing' | 'partial' | 'completed' | 'failed' | 'cancelled'>()
+      .notNull()
+      .default('queued'),
+    totalTargetPages: integer('total_target_pages').notNull().default(0),
+    completedPages: integer('completed_pages').notNull().default(0),
+    failedPages: integer('failed_pages').notNull().default(0),
+    targetPageNumbers: jsonb('target_page_numbers').$type<number[]>().notNull().default([]),
+    lastError: text('last_error'),
+    retryCount: integer('retry_count').notNull().default(0),
+    cancelRequested: boolean('cancel_requested').notNull().default(false),
+    startedAt: timestamp('started_at', { withTimezone: true }),
+    completedAt: timestamp('completed_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('doc_ocr_jobs_owner_status_idx').on(table.ownerUserId, table.status),
+    index('doc_ocr_jobs_workspace_idx').on(table.workspaceId),
+  ],
+);
+
 export const schema = {
   user,
   session,
@@ -533,4 +631,6 @@ export const schema = {
   documentChunkEmbeddings,
   documentEmbeddingJobs,
   chatProviders,
+  ocrProviders,
+  documentOcrJobs,
 };

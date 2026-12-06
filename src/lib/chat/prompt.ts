@@ -38,6 +38,7 @@ export function buildCitationsFromMatches(
     documentName: match.fileName || match.documentTitle,
     pageNumber: Math.max(1, Number(match.pageNumber) || 1),
     excerpt: buildExcerptSnippet(match.content, maxChars),
+    ...(match.extractionSource ? { extractionSource: match.extractionSource } : {}),
   }));
 }
 
@@ -127,8 +128,9 @@ export function buildBoundedContextBlocks(
     const cleanText = sanitizeUntrustedDocumentText(match.content);
     if (!cleanText) continue;
 
+    const sourceTag = match.extractionSource === 'ocr' ? ' | Source: OCR' : '';
     const block = [
-      `[${idx}] Document: ${docLabel} | Title: ${sanitizeUntrustedDocumentText(match.documentTitle)} | Page: ${match.pageNumber}`,
+      `[${idx}] Document: ${docLabel} | Title: ${sanitizeUntrustedDocumentText(match.documentTitle)} | Page: ${match.pageNumber}${sourceTag}`,
       cleanText,
     ].join('\n');
 

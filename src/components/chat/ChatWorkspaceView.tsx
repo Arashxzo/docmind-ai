@@ -214,14 +214,28 @@ export function ChatWorkspaceView({ conversationId }: { conversationId: string }
         </Link>
       );
     }
+    if (errorCode === 'OCR_NOT_CONFIGURED' || errorCode === 'OCR_FAILED') {
+      return (
+        <Link
+          href="/settings#ocr-providers"
+          className="min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1.5 rounded-md border border-[var(--dm-border-strong)] bg-[var(--dm-bg-surface)] hover:bg-[var(--dm-bg-elevated)] px-3 py-1.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 transition-colors"
+        >
+          <Settings className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>Configure OCR Provider</span>
+        </Link>
+      );
+    }
     if (errorCode === 'DOCUMENT_NOT_INDEXED' || errorCode === 'EMPTY_DOCUMENT_CONTEXT') {
+      const hasOcrPending = selectedDocuments.some(
+        (d) => d.status === 'ocr_required' || d.status === 'ocr_failed',
+      );
       return (
         <Link
           href="/documents"
           className="min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1.5 rounded-md border border-[var(--dm-border-strong)] bg-[var(--dm-bg-surface)] hover:bg-[var(--dm-bg-elevated)] px-3 py-1.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 transition-colors"
         >
           <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>Manage &amp; Index PDFs</span>
+          <span>{hasOcrPending ? 'Run OCR & Index Documents' : 'Manage & Index Documents'}</span>
         </Link>
       );
     }
@@ -403,22 +417,39 @@ export function ChatWorkspaceView({ conversationId }: { conversationId: string }
         </div>
       )}
 
-      {/* Indexing Warning Banner when selected backend PDFs lack embeddings */}
-      {backendMode && unindexedSelectedDocs.length > 0 && (
-        <div className="mt-2.5 rounded-md border border-amber-700/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
-          <span>
-            {embeddingProviderReady === false
-              ? 'Configure an online embedding provider in Settings and index these PDFs before running vector RAG.'
-              : `${unindexedSelectedDocs.length} selected PDF(s) have no vector embeddings yet under your active model.`}
-          </span>
-          <Link
-            href={embeddingProviderReady === false ? '/settings#embedding-providers' : '/documents'}
-            className="font-medium underline underline-offset-2 shrink-0"
-          >
-            {embeddingProviderReady === false ? 'Open Settings' : 'Index in Documents'}
-          </Link>
-        </div>
-      )}
+      {/* Indexing / OCR Warning Banner when selected backend documents lack vectors or OCR */}
+      {backendMode && unindexedSelectedDocs.length > 0 && (() => {
+        const ocrWaiting = unindexedSelectedDocs.filter(
+          (d) => d.status === 'ocr_required' || d.status === 'ocr_failed' || d.status === 'ocr_processing',
+        );
+        return (
+          <div className="mt-2.5 rounded-md border border-amber-700/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <span>
+              {ocrWaiting.length > 0
+                ? `${ocrWaiting.length} selected document(s) need OCR completion before vector indexing and retrieval.`
+                : embeddingProviderReady === false
+                  ? 'Configure an online embedding provider in Settings and index these documents before running vector RAG.'
+                  : `${unindexedSelectedDocs.length} selected document(s) have no vector embeddings yet under your active model.`}
+            </span>
+            <Link
+              href={
+                ocrWaiting.length > 0
+                  ? '/documents'
+                  : embeddingProviderReady === false
+                    ? '/settings#embedding-providers'
+                    : '/documents'
+              }
+              className="font-medium underline underline-offset-2 shrink-0"
+            >
+              {ocrWaiting.length > 0
+                ? 'Run OCR in Documents'
+                : embeddingProviderReady === false
+                  ? 'Open Settings'
+                  : 'Index in Documents'}
+            </Link>
+          </div>
+        );
+      })()}
 
       {/* Research Thread Messages */}
       <div className="flex-1 min-h-0 overflow-y-auto py-4 sm:py-6">
@@ -587,6 +618,7 @@ export function ChatWorkspaceView({ conversationId }: { conversationId: string }
                               </span>
                               <span className="inline-flex items-center gap-0.5 text-[11px] font-mono-tabular text-amber-700 dark:text-amber-400 shrink-0">
                                 p.{cit.pageNumber}
+                                {cit.extractionSource === 'ocr' ? ' OCR' : ''}
                                 <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
                               </span>
                             </div>

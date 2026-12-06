@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { ChatProviderError } from '@/lib/chat/types';
 import { EnvironmentConfigurationError } from '@/lib/config/env';
 import { EmbeddingProviderError } from '@/lib/embeddings/types';
+import { OcrProviderError } from '@/lib/ocr/types';
 import {
   CredentialEncryptionError,
   redactSecretsFromText,
@@ -130,6 +131,34 @@ export function toSafeApiErrorResponse(
       PROVIDER_ERROR: 502,
       DOCUMENT_NOT_INDEXED: 422,
       EMPTY_DOCUMENT_CONTEXT: 400,
+    };
+    return NextResponse.json(
+      {
+        error: redactSecretsFromText(err.message),
+        code: err.code,
+        providerId: err.providerId,
+        retryable: err.retryable,
+        ...(err.retryAfterMs !== undefined ? { retryAfterMs: err.retryAfterMs } : {}),
+      },
+      { status: statusMap[err.code] ?? 502 },
+    );
+  }
+
+  if (err instanceof OcrProviderError) {
+    const statusMap: Record<OcrProviderError['code'], number> = {
+      OCR_NOT_CONFIGURED: 422,
+      INVALID_CONFIG: 400,
+      MISSING_API_KEY: 400,
+      INVALID_CREDENTIALS: 401,
+      RATE_LIMITED: 429,
+      TIMEOUT: 504,
+      NETWORK_ERROR: 502,
+      INVALID_RESPONSE: 502,
+      MODEL_UNAVAILABLE: 400,
+      PROVIDER_ERROR: 502,
+      OCR_CANCELLED: 409,
+      UNSUPPORTED_FORMAT: 400,
+      PAGE_LIMIT_EXCEEDED: 400,
     };
     return NextResponse.json(
       {

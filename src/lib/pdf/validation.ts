@@ -1,4 +1,4 @@
-import type { PdfDocument, PdfErrorCode } from '../../types';
+import type { PdfDocument, PdfErrorCode, SupportedDocumentMimeType } from '../../types';
 
 export const DEFAULT_MAX_PDF_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB configurable default
 
@@ -6,6 +6,7 @@ export interface FileValidationResult {
   valid: boolean;
   code?: PdfErrorCode;
   reason?: string;
+  detectedMimeType?: SupportedDocumentMimeType;
 }
 
 export function formatLimitMb(bytes: number): string {
@@ -14,7 +15,7 @@ export function formatLimitMb(bytes: number): string {
 }
 
 /**
- * Validates filename, MIME type, non-empty size, and configurable maximum size.
+ * Validates filename, MIME type, non-empty size, and configurable maximum size for PDFs.
  * Extension and MIME alone are never trusted; byte-level `%PDF-` signature validation
  * must also run via `hasPdfMagicHeader`.
  */
@@ -55,7 +56,74 @@ export function validatePdfFileMetadata(
     };
   }
 
-  return { valid: true };
+  return { valid: true, detectedMimeType: 'application/pdf' };
+}
+
+/**
+ * Validates metadata for PDF, PNG, and JPEG/JPG document uploads.
+ * Never trusts extensions or MIME alone; callers must verify magic bytes via `detectDocumentMagicMimeType`.
+ */
+export function validateSupportedDocumentMetadata(
+  file: { name: string; type: string; size: number },
+  maxFileSizeBytes: number = DEFAULT_MAX_PDF_SIZE_BYTES,
+): FileValidationResult {
+  const normalizedName = file.name.trim().toLowerCase();
+  const normalizedMime = file.type.trim().toLowerCase();
+
+  let expectedMime: SupportedDocumentMimeType | null = null;
+  if (normalizedName.endsWith('.pdf')) {
+    if (
+      normalizedMime === 'application/pdf' ||
+      normalizedMime === 'application/x-pdf' ||
+      normalizedMime === '' ||
+      normalizedMime === 'application/octet-stream'
+    ) {
+      expectedMime = 'application/pdf';
+    }
+  } else if (normalizedName.endsWith('.png')) {
+    if (
+      normalizedMime === 'image/png' ||
+      normalizedMime === '' ||
+      normalizedMime === 'application/octet-stream'
+    ) {
+      expectedMime = 'image/png';
+    }
+  } else if (normalizedName.endsWith('.jpg') || normalizedName.endsWith('.jpeg')) {
+    if (
+      normalizedMime === 'image/jpeg' ||
+      normalizedMime === 'image/jpg' ||
+      normalizedMime === '' ||
+      normalizedMime === 'application/octet-stream'
+    ) {
+      expectedMime = 'image/jpeg';
+    }
+  }
+
+  if (!expectedMime) {
+    return {
+      valid: false,
+      code: 'INVALID_TYPE',
+      reason: 'Only PDF (.pdf), PNG (.png), and JPEG (.jpg, .jpeg) documents are supported.',
+    };
+  }
+
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    return {
+      valid: false,
+      code: 'EMPTY_FILE',
+      reason: 'The selected file is empty (0 bytes).',
+    };
+  }
+
+  if (file.size > maxFileSizeBytes) {
+    return {
+      valid: false,
+      code: 'FILE_TOO_LARGE',
+      reason: `File exceeds the ${formatLimitMb(maxFileSizeBytes)} per-file upload limit.`,
+    };
+  }
+
+  return { valid: true, detectedMimeType: expectedMime };
 }
 
 /**
@@ -107,6 +175,47 @@ export function hasPdfMagicHeader(bytes: Uint8Array): boolean {
   }
 
   return false;
+}
+
+/**
+ * Checks PNG magic bytes: 89 50 4E 47 0D 0A 1A 0A
+ */
+export function hasPngMagicHeader(bytes: Uint8Array): boolean {
+  if (!bytes || bytes.length < 8) return false;
+  return (
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  );
+}
+
+/**
+ * Checks JPEG magic bytes: FF D8 FF
+ */
+export function hasJpegMagicHeader(bytes: Uint8Array): boolean {
+  if (!bytes || bytes.length < 3) return false;
+  return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+}
+
+export function detectDocumentMagicMimeType(
+  bytes: Uint8Array,
+): SupportedDocumentMimeType | null {
+  if (hasPdfMagicHeader(bytes)) return 'application/pdf';
+  if (hasPngMagicHeader(bytes)) return 'image/png';
+  if (hasJpegMagicHeader(bytes)) return 'image/jpeg';
+  return null;
+}
+
+export function stripDocumentExtension(fileName: string): string {
+  return fileName
+    .replace(/\.(pdf|png|jpe?g)$/i, '')
+    .replace(/[-_]+/g, ' ')
+    .trim() || fileName;
 }
 
 export async function computeSha256Hex(buffer: ArrayBuffer): Promise<string> {

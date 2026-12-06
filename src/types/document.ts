@@ -1,16 +1,26 @@
+export type SupportedDocumentMimeType = 'application/pdf' | 'image/png' | 'image/jpeg';
+
 export type DocumentProcessingStatus =
   | 'uploading'
   | 'validating'
   | 'extracting'
+  | 'ocr_required'
+  | 'ocr_processing'
+  | 'ocr_completed'
   | 'saving'
+  | 'indexing'
   | 'ready'
-  | 'failed';
+  | 'failed'
+  | 'ocr_failed';
 
 export const ACTIVE_PROCESSING_STATUSES: readonly DocumentProcessingStatus[] = [
   'uploading',
   'validating',
   'extracting',
+  'ocr_processing',
+  'ocr_completed',
   'saving',
+  'indexing',
 ] as const;
 
 export function isProcessingStatus(status: DocumentProcessingStatus): boolean {
@@ -18,8 +28,15 @@ export function isProcessingStatus(status: DocumentProcessingStatus): boolean {
     status === 'uploading' ||
     status === 'validating' ||
     status === 'extracting' ||
-    status === 'saving'
+    status === 'ocr_processing' ||
+    status === 'ocr_completed' ||
+    status === 'saving' ||
+    status === 'indexing'
   );
+}
+
+export function isFailedStatus(status: DocumentProcessingStatus): boolean {
+  return status === 'failed' || status === 'ocr_failed';
 }
 
 export type PdfErrorCode =
@@ -33,7 +50,31 @@ export type PdfErrorCode =
   | 'QUOTA_EXCEEDED'
   | 'PROCESSING_INTERRUPTED'
   | 'MISSING_BLOB'
+  | 'PAGE_LIMIT_EXCEEDED'
+  | 'OCR_NOT_CONFIGURED'
+  | 'OCR_FAILED'
+  | 'OCR_CANCELLED'
   | 'UNKNOWN_ERROR';
+
+export type DocumentPageExtractionSource = 'native' | 'ocr' | 'empty';
+
+export type PageOcrStatus =
+  | 'not_required'
+  | 'pending'
+  | 'processing'
+  | 'completed'
+  | 'failed'
+  | 'skipped';
+
+export type DocumentOcrStatus =
+  | 'not_required'
+  | 'required'
+  | 'queued'
+  | 'processing'
+  | 'partial'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
 
 export interface DocumentHighlight {
   id: string;
@@ -48,6 +89,9 @@ export interface DocumentPageSection {
   content: string;
   charCount?: number;
   isEmpty?: boolean;
+  extractionSource?: DocumentPageExtractionSource;
+  ocrStatus?: PageOcrStatus;
+  ocrError?: string;
   highlights?: DocumentHighlight[];
 }
 
@@ -70,7 +114,7 @@ export interface PdfDocument {
   fileName: string;
   fileSizeBytes: number;
   pageCount: number;
-  mimeType: 'application/pdf';
+  mimeType: SupportedDocumentMimeType;
   status: DocumentProcessingStatus;
   uploadProgress: number;
   processingStageLabel?: string;
@@ -85,6 +129,12 @@ export interface PdfDocument {
   errorCode?: PdfErrorCode;
   hasExtractableText?: boolean;
   requiresOcr?: boolean;
+  ocrStatus?: DocumentOcrStatus;
+  ocrPagesTotal?: number;
+  ocrPagesCompleted?: number;
+  ocrPagesFailed?: number;
+  ocrRequiredPages?: number[];
+  ocrErrorMessage?: string;
   contentHash?: string;
   chunkCount?: number;
   extractedCharCount?: number;
