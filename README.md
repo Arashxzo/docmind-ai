@@ -42,7 +42,23 @@ In the authenticated backend mode, the browser extracts native PDF text and send
 
 ## Screenshots
 
-No screenshots are currently included in this repository. Screenshots can be added here when reviewed, non-sensitive captures are available.
+Screenshots below show the local authenticated workspace. The demo account currently has no uploaded documents or conversations.
+
+### Overview
+
+![DocMind AI overview dashboard](public/screenshots/overview.png)
+
+### Documents and semantic search
+
+![Document library and semantic search](public/screenshots/documents.png)
+
+### Research conversations
+
+![Research conversations](public/screenshots/conversations.png)
+
+### Account and workspace settings
+
+![Account and workspace settings](public/screenshots/settings.png)
 
 ## Requirements
 
