@@ -104,7 +104,7 @@ export async function ensureUserWorkspace(params: {
       workspaceId,
       role: 'Workspace Owner',
       organization: 'Personal Workspace',
-      avatarUrl: params.avatarUrl || '/images/avatar_workspace_user.jpg',
+      avatarUrl: '',
       updatedAt: now,
     })
     .onConflictDoNothing();

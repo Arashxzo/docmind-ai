@@ -850,7 +850,7 @@ export async function appendConversationMessagesForUser(params: {
   });
 }
 
-const DEFAULT_AVATAR_URL = '/images/avatar_workspace_user.jpg';
+const LEGACY_DEFAULT_AVATAR_URL = '/images/avatar_workspace_user.jpg';
 const ALLOWED_PREFERRED_MODELS = new Set<WorkspaceSettings['ai']['preferredModel']>([
   'balanced',
   'fast',
@@ -874,10 +874,17 @@ const ALLOWED_DENSITIES = new Set<WorkspaceSettings['appearance']['density']>([
 ]);
 
 function resolveSafeAvatarUrl(candidate?: string | null): string {
+  if (
+    typeof candidate !== 'string' ||
+    !candidate.trim() ||
+    candidate.trim() === LEGACY_DEFAULT_AVATAR_URL
+  ) {
+    return '';
+  }
   if (typeof candidate === 'string' && isValidSafeAvatarUrl(candidate)) {
     return candidate.trim();
   }
-  return DEFAULT_AVATAR_URL;
+  return '';
 }
 
 export async function getUserSettingsRecord(params: {

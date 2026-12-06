@@ -55,9 +55,13 @@ function removeLegacySampleProfile(settings: WorkspaceSettings): WorkspaceSettin
     profile.role === 'Principal Product Counsel' &&
     profile.organization === 'Northstar Research Group';
 
-  return isLegacySample
-    ? { ...settings, profile: DEFAULT_WORKSPACE_SETTINGS.profile }
-    : settings;
+  if (isLegacySample) {
+    return { ...settings, profile: DEFAULT_WORKSPACE_SETTINGS.profile };
+  }
+  if (profile.avatarUrl === '/images/avatar_workspace_user.jpg') {
+    return { ...settings, profile: { ...profile, avatarUrl: '' } };
+  }
+  return settings;
 }
 
 export interface UploadResult {
@@ -353,7 +357,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         email: sessionUser.email,
         role: '',
         organization: '',
-        avatarUrl: sessionUser.image || '',
+        avatarUrl: '',
       },
     }));
     profileLoadStatusRef.current = 'loading';

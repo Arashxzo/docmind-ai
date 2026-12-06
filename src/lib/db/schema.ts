@@ -140,7 +140,7 @@ export const workspaceSettings = pgTable(
       .references(() => workspaces.id, { onDelete: 'cascade' }),
     role: text('role').notNull().default('Workspace Member'),
     organization: text('organization').notNull().default('Personal Workspace'),
-    avatarUrl: text('avatar_url').notNull().default('/images/avatar_workspace_user.jpg'),
+    avatarUrl: text('avatar_url').notNull().default(''),
     preferredModel: text('preferred_model')
       .$type<'balanced' | 'reasoning' | 'fast'>()
       .notNull()

@@ -74,7 +74,7 @@ function createAuthInstance() {
                 workspaceId,
                 role: 'Workspace Owner',
                 organization: 'Personal Workspace',
-                avatarUrl: createdUser.image || '/images/avatar_workspace_user.jpg',
+                avatarUrl: '',
                 updatedAt: now,
               })
               .onConflictDoNothing();

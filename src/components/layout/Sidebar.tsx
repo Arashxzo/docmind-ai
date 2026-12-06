@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useWorkspace } from '@/context/WorkspaceContext';
 import { formatShortDate } from '@/lib/format';
+import { getUserInitials } from '@/lib/profile';
 import { buttonClasses } from '@/components/ui/primitives';
 import { DocMindLogo } from './DocMindLogo';
 
@@ -82,12 +83,7 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
   const displaySub = currentUser?.email || settings.profile.role;
   const isProfileLoading = profileLoadStatus === 'loading';
 
-  const initials = displayName
-    .split(' ')
-    .map((part) => part[0])
-    .join('')
-    .slice(0, 2)
-    .toUpperCase();
+  const initials = getUserInitials(displayName);
 
   const sidebarContent = (
     <div className="flex h-full flex-col bg-[var(--dm-bg-sidebar)] border-r border-[var(--dm-border)] select-none">

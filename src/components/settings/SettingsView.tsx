@@ -1,12 +1,13 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { CheckCircle2, LogOut, RotateCcw, Save } from 'lucide-react';
+import { Camera, CheckCircle2, LogOut, RotateCcw, Save, Trash2 } from 'lucide-react';
 import { DEFAULT_WORKSPACE_SETTINGS } from '@/data/seed';
 import { useWorkspace } from '@/context/WorkspaceContext';
 import { PageHeader } from '@/components/common/PageHeader';
+import { getUserInitials } from '@/lib/profile';
 import { ChatProviderSection } from '@/components/settings/ChatProviderSection';
 import { EmbeddingProviderSection } from '@/components/settings/EmbeddingProviderSection';
 import { OcrProviderSection } from '@/components/settings/OcrProviderSection';
@@ -33,6 +34,9 @@ export function SettingsView() {
   } = useWorkspace();
   const [draft, setDraft] = useState<WorkspaceSettings>(settings);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [avatarBusy, setAvatarBusy] = useState(false);
+  const [avatarError, setAvatarError] = useState<string | null>(null);
+  const avatarInputRef = useRef<HTMLInputElement>(null);
   const canSaveSettings =
     profileLoadStatus === 'loaded' &&
     (authStatus !== 'loading' || !backendMode);
@@ -47,6 +51,88 @@ export function SettingsView() {
     updateSettings(draft);
     setSavedNotice(true);
     window.setTimeout(() => setSavedNotice(false), 2600);
+  };
+
+  const setAvatarUrl = (avatarUrl: string) => {
+    const next = {
+      ...draft,
+      profile: { ...draft.profile, avatarUrl },
+    };
+    setDraft(next);
+    updateSettings(next);
+  };
+
+  const handleAvatarSelection = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+
+    setAvatarBusy(true);
+    setAvatarError(null);
+    try {
+      if (file.type !== 'image/png' && file.type !== 'image/jpeg') {
+        throw new Error('Choose a PNG or JPEG image.');
+      }
+
+      let avatarUrl: string;
+      if (backendMode) {
+        if (file.size > 5 * 1024 * 1024) {
+          throw new Error('Profile photos must be 5 MB or smaller.');
+        }
+        const response = await fetch('/api/profile/avatar', {
+          method: 'POST',
+          headers: { 'Content-Type': file.type },
+          body: file,
+        });
+        const payload = (await response.json()) as { avatarUrl?: string; error?: string };
+        if (!response.ok || !payload.avatarUrl) {
+          throw new Error(payload.error || 'Failed to upload profile photo.');
+        }
+        avatarUrl = payload.avatarUrl;
+      } else {
+        if (file.size > 512 * 1024) {
+          throw new Error('Profile photos in local mode must be 512 KB or smaller.');
+        }
+        avatarUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            if (typeof reader.result === 'string') resolve(reader.result);
+            else reject(new Error('Failed to read the selected image.'));
+          };
+          reader.onerror = () => reject(new Error('Failed to read the selected image.'));
+          reader.readAsDataURL(file);
+        });
+      }
+
+      setAvatarUrl(avatarUrl);
+    } catch (error) {
+      setAvatarError(
+        error instanceof Error ? error.message : 'Failed to upload profile photo.',
+      );
+    } finally {
+      setAvatarBusy(false);
+    }
+  };
+
+  const handleRemoveAvatar = async () => {
+    setAvatarBusy(true);
+    setAvatarError(null);
+    try {
+      if (backendMode) {
+        const response = await fetch('/api/profile/avatar', { method: 'DELETE' });
+        const payload = (await response.json()) as { avatarUrl?: string; error?: string };
+        if (!response.ok || payload.avatarUrl !== '') {
+          throw new Error(payload.error || 'Failed to remove profile photo.');
+        }
+      }
+      setAvatarUrl('');
+    } catch (error) {
+      setAvatarError(
+        error instanceof Error ? error.message : 'Failed to remove profile photo.',
+      );
+    } finally {
+      setAvatarBusy(false);
+    }
   };
 
   const handleInstantAppearanceChange = (
@@ -183,22 +269,68 @@ export function SettingsView() {
             </div>
           ) : (
             <>
-              <div className="flex items-center gap-3.5">
-                <img
-                  src={draft.profile.avatarUrl}
-                  alt={draft.profile.fullName}
-                  referrerPolicy="no-referrer"
-                  className="h-12 w-12 rounded-md object-cover border border-[var(--dm-border)]"
-                />
-                <div>
-                  <div className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
-                    {draft.profile.fullName}
+              <div className="flex flex-wrap items-center gap-3.5">
+                <div className="flex min-w-0 items-center gap-3.5">
+                  <div className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-md border border-[var(--dm-border)] bg-zinc-200 text-sm font-semibold text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200">
+                    {draft.profile.avatarUrl ? (
+                      <img
+                        src={draft.profile.avatarUrl}
+                        alt={draft.profile.fullName}
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <span>{getUserInitials(draft.profile.fullName)}</span>
+                    )}
                   </div>
-                  <div className="text-xs text-zinc-500 dark:text-zinc-400">
-                    {draft.profile.organization}
+                  <div className="min-w-0">
+                    <div className="truncate text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                      {draft.profile.fullName}
+                    </div>
+                    <div className="truncate text-xs text-zinc-500 dark:text-zinc-400">
+                      {draft.profile.organization}
+                    </div>
                   </div>
                 </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    ref={avatarInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg"
+                    onChange={handleAvatarSelection}
+                    className="sr-only"
+                    aria-label="Choose profile photo"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => avatarInputRef.current?.click()}
+                    disabled={avatarBusy}
+                    className={buttonClasses('secondary', 'sm')}
+                  >
+                    <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{avatarBusy ? 'Uploading…' : 'Upload photo'}</span>
+                  </button>
+                  {draft.profile.avatarUrl && (
+                    <button
+                      type="button"
+                      onClick={handleRemoveAvatar}
+                      disabled={avatarBusy}
+                      className={buttonClasses('secondary', 'sm')}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Use initials</span>
+                    </button>
+                  )}
+                </div>
               </div>
+              <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                PNG or JPEG. {backendMode ? 'Maximum 5 MB.' : 'Maximum 512 KB in local mode.'}
+              </p>
+              {avatarError && (
+                <p role="alert" className="text-xs text-red-700 dark:text-red-300">
+                  {avatarError}
+                </p>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <label className="space-y-1.5 block">

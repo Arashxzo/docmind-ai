@@ -7,7 +7,7 @@ export const DEFAULT_WORKSPACE_SETTINGS: WorkspaceSettings = {
     email: '',
     role: 'Workspace Owner',
     organization: 'Personal Workspace',
-    avatarUrl: '/images/avatar_workspace_user.jpg',
+    avatarUrl: '',
   },
   ai: {
     preferredModel: 'balanced',
