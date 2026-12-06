@@ -47,6 +47,20 @@ export interface GlobalEmbeddingEnvConfig {
   embeddingVersion: string;
 }
 
+export interface GlobalChatEnvConfig {
+  providerId: string;
+  displayName: string;
+  baseUrl: string;
+  endpointPath: string;
+  apiKey: string;
+  model: string;
+  timeoutMs: number;
+  maxOutputTokens: number;
+  temperature: number;
+  customHeaders?: Record<string, string>;
+  providerOptions?: Record<string, unknown>;
+}
+
 export interface BackendReadiness {
   backendConfigured: boolean;
   databaseConfigured: boolean;
@@ -54,6 +68,8 @@ export interface BackendReadiness {
   s3Configured: boolean;
   embeddingConfigured: boolean;
   personalProvidersAllowed: boolean;
+  chatConfigured: boolean;
+  chatPersonalProvidersAllowed: boolean;
   credentialEncryptionConfigured: boolean;
   missingEnvVars: string[];
 }
@@ -318,6 +334,84 @@ export function getGlobalEmbeddingEnvConfig(
   };
 }
 
+export function isChatPersonalProvidersAllowed(env: EnvSource = process.env): boolean {
+  return parseBooleanFlag(readTrimmed(env, 'CHAT_ALLOW_PERSONAL_PROVIDERS'), true);
+}
+
+export function getGlobalChatEnvConfig(
+  env: EnvSource = process.env,
+): GlobalChatEnvConfig | null {
+  const providerId = readTrimmed(env, 'CHAT_PROVIDER');
+  const baseUrl = readTrimmed(env, 'CHAT_BASE_URL');
+  const apiKey = readTrimmed(env, 'CHAT_API_KEY');
+  const model = readTrimmed(env, 'CHAT_MODEL');
+
+  const anyPrimarySet = Boolean(providerId || baseUrl || apiKey || model);
+  if (!anyPrimarySet) {
+    return null;
+  }
+
+  const missing: string[] = [];
+  if (!providerId) missing.push('CHAT_PROVIDER');
+  if (!baseUrl) missing.push('CHAT_BASE_URL');
+  if (!apiKey) missing.push('CHAT_API_KEY');
+  if (!model) missing.push('CHAT_MODEL');
+
+  if (missing.length > 0) {
+    throw new EnvironmentConfigurationError(
+      `Global chat provider configuration is incomplete. Missing: ${missing.join(', ')}.`,
+      missing,
+    );
+  }
+
+  const rawTimeout = readTrimmed(env, 'CHAT_TIMEOUT');
+  const parsedTimeout = rawTimeout ? Number.parseInt(rawTimeout, 10) : 60_000;
+  const timeoutMs = Number.isFinite(parsedTimeout)
+    ? Math.min(Math.max(parsedTimeout, 1_000), 180_000)
+    : 60_000;
+
+  const rawMaxTokens = readTrimmed(env, 'CHAT_MAX_OUTPUT_TOKENS');
+  const parsedMaxTokens = rawMaxTokens ? Number.parseInt(rawMaxTokens, 10) : 1_200;
+  const maxOutputTokens = Number.isFinite(parsedMaxTokens)
+    ? Math.min(Math.max(parsedMaxTokens, 64), 32_768)
+    : 1_200;
+
+  const rawTemp = readTrimmed(env, 'CHAT_TEMPERATURE');
+  const parsedTemp = rawTemp !== undefined ? Number.parseFloat(rawTemp) : 0.2;
+  const temperature = Number.isFinite(parsedTemp)
+    ? Math.min(Math.max(parsedTemp, 0), 2)
+    : 0.2;
+
+  const rawHeaders = parseOptionalJsonRecord<Record<string, unknown>>(
+    readTrimmed(env, 'CHAT_CUSTOM_HEADERS'),
+    'CHAT_CUSTOM_HEADERS',
+  );
+  const customHeaders = rawHeaders
+    ? Object.fromEntries(
+        Object.entries(rawHeaders).map(([k, v]) => [k, String(v)]),
+      )
+    : undefined;
+
+  const providerOptions = parseOptionalJsonRecord<Record<string, unknown>>(
+    readTrimmed(env, 'CHAT_PROVIDER_OPTIONS'),
+    'CHAT_PROVIDER_OPTIONS',
+  );
+
+  return {
+    providerId: providerId!.toLowerCase(),
+    displayName: readTrimmed(env, 'CHAT_DISPLAY_NAME') ?? `Global (${providerId})`,
+    baseUrl: baseUrl!.replace(/\/+$/, ''),
+    endpointPath: readTrimmed(env, 'CHAT_ENDPOINT_PATH') ?? '/chat/completions',
+    apiKey: apiKey!,
+    model: model!,
+    timeoutMs,
+    maxOutputTokens,
+    temperature,
+    customHeaders,
+    providerOptions,
+  };
+}
+
 export function getS3Config(env: EnvSource = process.env): S3StorageConfig {
   const endpoint = readTrimmed(env, 'S3_ENDPOINT');
   const region = readTrimmed(env, 'S3_REGION') ?? 'us-east-1';
@@ -366,6 +460,7 @@ export function getBackendReadiness(env: EnvSource = process.env): BackendReadin
   let authConfigured = false;
   let s3Configured = false;
   let embeddingConfigured = false;
+  let chatConfigured = false;
   let credentialEncryptionConfigured = false;
 
   try {
@@ -402,6 +497,12 @@ export function getBackendReadiness(env: EnvSource = process.env): BackendReadin
   }
 
   try {
+    chatConfigured = getGlobalChatEnvConfig(env) !== null;
+  } catch {
+    chatConfigured = false;
+  }
+
+  try {
     getCredentialEncryptionKey(env);
     credentialEncryptionConfigured = true;
   } catch {
@@ -415,6 +516,8 @@ export function getBackendReadiness(env: EnvSource = process.env): BackendReadin
     s3Configured,
     embeddingConfigured,
     personalProvidersAllowed: isPersonalProvidersAllowed(env),
+    chatConfigured,
+    chatPersonalProvidersAllowed: isChatPersonalProvidersAllowed(env),
     credentialEncryptionConfigured,
     missingEnvVars: Array.from(missingEnvVars),
   };

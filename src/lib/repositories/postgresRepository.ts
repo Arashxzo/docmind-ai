@@ -1,8 +1,9 @@
-import { and, asc, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { getDb } from '@/lib/db';
 import {
   chatMessages,
   conversations,
+  documentChunkEmbeddings,
   documentChunks,
   documentPages,
   documents,
@@ -17,6 +18,7 @@ import type {
   PdfChunk,
   PdfDocument,
   PdfErrorCode,
+  SourceCitation,
   WorkspaceSettings,
 } from '@/types';
 
@@ -579,6 +581,124 @@ export async function deleteConversationForUser(
   return deleted.length > 0;
 }
 
+export async function getConversationForUser(
+  userId: string,
+  conversationId: string,
+  workspaceId?: string,
+): Promise<Conversation | null> {
+  const db = getDb();
+  const convRows = await db
+    .select()
+    .from(conversations)
+    .where(
+      and(
+        eq(conversations.id, conversationId),
+        eq(conversations.ownerUserId, userId),
+        ...(workspaceId ? [eq(conversations.workspaceId, workspaceId)] : []),
+      ),
+    )
+    .limit(1);
+
+  if (convRows.length === 0) return null;
+  const row = convRows[0];
+
+  const msgRows = await db
+    .select()
+    .from(chatMessages)
+    .where(
+      and(
+        eq(chatMessages.conversationId, conversationId),
+        eq(chatMessages.ownerUserId, userId),
+      ),
+    )
+    .orderBy(asc(chatMessages.createdAt));
+
+  return {
+    id: row.id,
+    workspaceId: row.workspaceId,
+    title: row.title,
+    documentIds: Array.isArray(row.documentIds) ? row.documentIds : [],
+    messages: msgRows.map(mapMessageRow),
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+export async function getDocumentIndexingSummaryForRag(params: {
+  userId: string;
+  workspaceId: string;
+  documentIds: string[];
+  configFingerprint: string;
+}): Promise<{
+  ownedIds: string[];
+  readyDocIds: string[];
+  unreadyDocTitles: string[];
+  indexedCountByDoc: Map<string, number>;
+}> {
+  if (params.documentIds.length === 0) {
+    return {
+      ownedIds: [],
+      readyDocIds: [],
+      unreadyDocTitles: [],
+      indexedCountByDoc: new Map(),
+    };
+  }
+
+  const db = getDb();
+  const docRows = await db
+    .select({
+      id: documents.id,
+      title: documents.title,
+      fileName: documents.fileName,
+      status: documents.status,
+    })
+    .from(documents)
+    .where(
+      and(
+        eq(documents.ownerUserId, params.userId),
+        eq(documents.workspaceId, params.workspaceId),
+        inArray(documents.id, params.documentIds),
+      ),
+    );
+
+  const ownedIds = docRows.map((d) => d.id);
+  const readyDocIds = docRows.filter((d) => d.status === 'ready').map((d) => d.id);
+  const unreadyDocTitles = docRows
+    .filter((d) => d.status !== 'ready')
+    .map((d) => d.title || d.fileName);
+
+  const indexedCountByDoc = new Map<string, number>();
+  if (readyDocIds.length > 0) {
+    const counts = await db
+      .select({
+        documentId: documentChunkEmbeddings.documentId,
+        readyCount: sql<number>`count(*)::int`,
+      })
+      .from(documentChunkEmbeddings)
+      .where(
+        and(
+          eq(documentChunkEmbeddings.ownerUserId, params.userId),
+          eq(documentChunkEmbeddings.workspaceId, params.workspaceId),
+          eq(documentChunkEmbeddings.configFingerprint, params.configFingerprint),
+          eq(documentChunkEmbeddings.status, 'ready'),
+          inArray(documentChunkEmbeddings.documentId, readyDocIds),
+        ),
+      )
+      .groupBy(documentChunkEmbeddings.documentId);
+
+    for (const row of counts) {
+      indexedCountByDoc.set(row.documentId, Number(row.readyCount) || 0);
+    }
+  }
+
+  return {
+    ownedIds,
+    readyDocIds,
+    unreadyDocTitles,
+    indexedCountByDoc,
+  };
+}
+
 export async function appendConversationMessagesForUser(params: {
   userId: string;
   conversationId: string;
@@ -586,6 +706,7 @@ export async function appendConversationMessagesForUser(params: {
     id: string;
     role: 'user' | 'assistant' | 'system';
     content: string;
+    citations?: SourceCitation[];
     contextDocumentIds?: string[];
     isPhase1Notice?: boolean;
     isError?: boolean;
@@ -624,7 +745,7 @@ export async function appendConversationMessagesForUser(params: {
           ownerUserId: params.userId,
           role: m.role,
           content: m.content,
-          citations: [],
+          citations: Array.isArray(m.citations) ? m.citations : [],
           contextDocumentIds: m.contextDocumentIds ?? [],
           isPhase1Notice: Boolean(m.isPhase1Notice),
           isError: Boolean(m.isError),

@@ -167,3 +167,87 @@ test('getGlobalEmbeddingEnvConfig, isPersonalProvidersAllowed, and getCredential
   assert.equal(keyBuf.length, 32);
 });
 
+test('getGlobalChatEnvConfig, isChatPersonalProvidersAllowed, and getBackendReadiness validate Phase 7 CHAT_* env vars', async () => {
+  const {
+    getGlobalChatEnvConfig,
+    isChatPersonalProvidersAllowed,
+    getBackendReadiness: readReadiness,
+  } = await import('./env');
+
+  assert.equal(getGlobalChatEnvConfig({}), null);
+  assert.equal(isChatPersonalProvidersAllowed({}), true);
+  assert.equal(isChatPersonalProvidersAllowed({ CHAT_ALLOW_PERSONAL_PROVIDERS: 'false' }), false);
+
+  assert.throws(
+    () =>
+      getGlobalChatEnvConfig({
+        CHAT_PROVIDER: 'openai-compatible',
+        CHAT_BASE_URL: 'https://openrouter.ai/api/v1',
+      }),
+    EnvironmentConfigurationError,
+  );
+
+  assert.throws(
+    () =>
+      getGlobalChatEnvConfig({
+        CHAT_PROVIDER: 'openai-compatible',
+        CHAT_BASE_URL: 'https://api.openai.com/v1',
+        CHAT_API_KEY: 'sk-test-123',
+        CHAT_MODEL: 'gpt-4o-mini',
+        CHAT_CUSTOM_HEADERS: '{not-valid-json',
+      }),
+    EnvironmentConfigurationError,
+  );
+
+  const clamped = getGlobalChatEnvConfig({
+    CHAT_PROVIDER: 'openai-compatible',
+    CHAT_BASE_URL: 'https://api.openai.com/v1',
+    CHAT_API_KEY: 'sk-test-123',
+    CHAT_MODEL: 'gpt-4o-mini',
+    CHAT_TEMPERATURE: '3.5',
+  });
+  assert.equal(clamped?.temperature, 2);
+
+  const globalChat = getGlobalChatEnvConfig({
+    CHAT_PROVIDER: 'openai-compatible',
+    CHAT_BASE_URL: 'https://openrouter.ai/api/v1/',
+    CHAT_API_KEY: 'sk-or-v1-global-secret',
+    CHAT_MODEL: 'openai/gpt-4o-mini',
+    CHAT_TIMEOUT: '45000',
+    CHAT_MAX_OUTPUT_TOKENS: '2048',
+    CHAT_TEMPERATURE: '0.15',
+    CHAT_CUSTOM_HEADERS: '{"HTTP-Referer":"https://docmind.example.com"}',
+    CHAT_PROVIDER_OPTIONS: '{"extraBody":{"top_p":0.9}}',
+  });
+
+  assert.ok(globalChat);
+  assert.equal(globalChat.providerId, 'openai-compatible');
+  assert.equal(globalChat.baseUrl, 'https://openrouter.ai/api/v1');
+  assert.equal(globalChat.endpointPath, '/chat/completions');
+  assert.equal(globalChat.model, 'openai/gpt-4o-mini');
+  assert.equal(globalChat.timeoutMs, 45_000);
+  assert.equal(globalChat.maxOutputTokens, 2048);
+  assert.equal(globalChat.temperature, 0.15);
+  assert.deepEqual(globalChat.customHeaders, {
+    'HTTP-Referer': 'https://docmind.example.com',
+  });
+  assert.deepEqual(globalChat.providerOptions, { extraBody: { top_p: 0.9 } });
+
+  const readiness = readReadiness({
+    DATABASE_URL: 'postgresql://docmind:pw@localhost:5432/docmind',
+    BETTER_AUTH_SECRET: '0123456789abcdef0123456789abcdef',
+    S3_BUCKET: 'docmind-pdfs',
+    S3_ACCESS_KEY_ID: 'key',
+    S3_SECRET_ACCESS_KEY: 'secret',
+    CHAT_PROVIDER: 'openai-compatible',
+    CHAT_BASE_URL: 'https://openrouter.ai/api/v1',
+    CHAT_API_KEY: 'sk-or-v1-global-secret',
+    CHAT_MODEL: 'openai/gpt-4o-mini',
+    CHAT_ALLOW_PERSONAL_PROVIDERS: 'false',
+  });
+
+  assert.equal(readiness.chatConfigured, true);
+  assert.equal(readiness.chatPersonalProvidersAllowed, false);
+});
+
+

@@ -16,6 +16,7 @@ import {
   MessageSquare,
   RotateCcw,
   Send,
+  Square,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -23,8 +24,9 @@ import { useWorkspace } from '@/context/WorkspaceContext';
 import { clampPageNumber, formatFileSize, formatShortDate, formatTimeLabel } from '@/lib/format';
 import { StatusLabel } from '@/components/common/StatusLabel';
 import { EmptyState } from '@/components/common/EmptyState';
+import { MarkdownRenderer } from '@/components/chat/MarkdownRenderer';
 import { buttonClasses, SURFACE_CARD_CLASS } from '@/components/ui/primitives';
-import { isProcessingStatus } from '@/types';
+import { isProcessingStatus, type SourceCitation } from '@/types';
 
 export function DocumentViewerView({ documentId }: { documentId: string }) {
   const router = useRouter();
@@ -38,6 +40,8 @@ export function DocumentViewerView({ documentId }: { documentId: string }) {
     retryDocumentProcessing,
     createConversation,
     sendMessage,
+    stopGeneration,
+    retryFailedMessage,
   } = useWorkspace();
 
   const document = useMemo(
@@ -157,6 +161,18 @@ export function DocumentViewerView({ documentId }: { documentId: string }) {
     handlePageChange(pageNumber);
     setPreviewMode('structured');
     setMobilePanel('reader');
+  };
+
+  const handleCitationNavigate = (cit: SourceCitation) => {
+    if (cit.documentId === document.id) {
+      handleSelectHighlight(cit.highlightId ?? '', cit.pageNumber);
+    } else {
+      router.push(
+        `/documents/${cit.documentId}?page=${cit.pageNumber}${
+          cit.highlightId ? `&highlight=${cit.highlightId}` : ''
+        }`,
+      );
+    }
   };
 
   const handleOpenFullChat = () => {
@@ -385,36 +401,72 @@ export function DocumentViewerView({ documentId }: { documentId: string }) {
         {!activeSplitConversation || activeSplitConversation.messages.length === 0 ? (
           <div className="p-4 text-xs text-zinc-500 dark:text-zinc-400 space-y-2 leading-relaxed">
             <p>
-              Ask a question while reading this document side-by-side. Your scoped query is captured cleanly without fabricating synthetic AI responses.
+              Ask a question while reading this document side-by-side. DocMind retrieves matching chunks from this PDF and jumps directly to cited pages.
             </p>
           </div>
         ) : (
           activeSplitConversation.messages.map((msg) => (
-            <div key={msg.id} className="p-4 space-y-2">
+            <div
+              key={msg.id}
+              className={`p-4 space-y-2 ${msg.isError ? 'bg-red-500/[0.04]' : ''}`}
+            >
               <div className="flex items-center justify-between text-[11px] text-zinc-500 dark:text-zinc-400">
                 <span className="font-medium text-zinc-800 dark:text-zinc-200 inline-flex items-center gap-1">
+                  {msg.isError && <AlertTriangle className="h-3 w-3 text-red-600 dark:text-red-400" />}
                   {msg.isPhase1Notice && <Info className="h-3 w-3 text-amber-600 dark:text-amber-400" />}
                   {msg.role === 'user'
                     ? 'You'
-                    : msg.isPhase1Notice
-                      ? 'System Notice'
+                    : msg.isError
+                      ? 'RAG Error'
                       : 'DocMind AI'}
+                  {msg.isStreaming && (
+                    <Loader2 className="h-3 w-3 animate-spin text-amber-600 dark:text-amber-400" />
+                  )}
                 </span>
                 <span className="font-mono-tabular">{formatTimeLabel(msg.createdAt)}</span>
               </div>
-              <p className="text-xs leading-relaxed text-zinc-700 dark:text-zinc-300 whitespace-pre-wrap">
-                {msg.content}
-              </p>
+              {msg.role === 'user' || msg.isError ? (
+                <p
+                  className={`text-xs leading-relaxed whitespace-pre-wrap ${
+                    msg.isError
+                      ? 'text-red-800 dark:text-red-200'
+                      : 'text-zinc-800 dark:text-zinc-200 font-medium'
+                  }`}
+                >
+                  {msg.content}
+                </p>
+              ) : msg.content.length === 0 && msg.isStreaming ? (
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 italic">
+                  Searching document vectors...
+                </p>
+              ) : (
+                <MarkdownRenderer
+                  content={msg.content}
+                  citations={msg.citations}
+                  onCitationClick={handleCitationNavigate}
+                  className="text-xs leading-relaxed text-zinc-700 dark:text-zinc-300"
+                />
+              )}
+              {msg.isError && msg.failedPrompt && activeSplitConversation && (
+                <button
+                  type="button"
+                  onClick={() => void retryFailedMessage(activeSplitConversation.id, msg.id)}
+                  className="inline-flex min-h-[36px] items-center gap-1 rounded border border-red-600/35 bg-red-500/10 px-2.5 py-1 text-[11px] font-medium text-red-700 dark:text-red-200 hover:bg-red-500/20 cursor-pointer"
+                >
+                  <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                  <span>Retry</span>
+                </button>
+              )}
               {msg.citations && msg.citations.length > 0 && (
                 <div className="flex flex-wrap gap-1.5 pt-1">
-                  {msg.citations.map((cit) => (
+                  {msg.citations.map((cit, idx) => (
                     <button
                       key={cit.id}
                       type="button"
-                      onClick={() => handleSelectHighlight(cit.highlightId ?? '', cit.pageNumber)}
+                      onClick={() => handleCitationNavigate(cit)}
                       className="inline-flex min-h-[44px] sm:min-h-[32px] items-center gap-1 rounded border border-[var(--dm-border)] bg-[var(--dm-bg-elevated)] px-2.5 py-1 text-[11px] font-mono-tabular text-amber-800 dark:text-amber-300 hover:border-amber-600/40 cursor-pointer"
                     >
-                      <span>p.{cit.pageNumber}</span>
+                      <span>[{idx + 1}] p.{cit.pageNumber}</span>
                     </button>
                   ))}
                 </div>
@@ -422,10 +474,10 @@ export function DocumentViewerView({ documentId }: { documentId: string }) {
             </div>
           ))
         )}
-        {splitLoading && (
+        {splitLoading && !activeSplitConversation?.messages.some((m) => m.isStreaming) && (
           <div className="p-4 flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            <span>Dispatching scoped query...</span>
+            <span>Searching document vectors...</span>
           </div>
         )}
       </div>
@@ -443,14 +495,25 @@ export function DocumentViewerView({ documentId }: { documentId: string }) {
             aria-label="Ask about this document"
             className="flex-1 min-w-0 min-h-[44px] sm:min-h-[36px] rounded-md bg-[var(--dm-bg-surface)] border border-[var(--dm-border)] px-3 text-xs text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-500"
           />
-          <button
-            type="submit"
-            disabled={!splitPrompt.trim() || splitLoading}
-            aria-label="Send split chat prompt"
-            className="min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] inline-flex items-center justify-center rounded-md bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white disabled:opacity-40 text-white dark:text-zinc-950 transition-colors cursor-pointer shrink-0"
-          >
-            <Send className="h-3.5 w-3.5" />
-          </button>
+          {splitLoading && activeSplitConversation ? (
+            <button
+              type="button"
+              onClick={() => stopGeneration(activeSplitConversation.id)}
+              aria-label="Stop generating"
+              className="min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] inline-flex items-center justify-center rounded-md border border-[var(--dm-border-strong)] bg-[var(--dm-bg-surface)] hover:bg-[var(--dm-bg-elevated)] text-zinc-800 dark:text-zinc-100 transition-colors cursor-pointer shrink-0"
+            >
+              <Square className="h-3 w-3 fill-current" />
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={!splitPrompt.trim() || splitLoading}
+              aria-label="Send split chat prompt"
+              className="min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] inline-flex items-center justify-center rounded-md bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white disabled:opacity-40 text-white dark:text-zinc-950 transition-colors cursor-pointer shrink-0"
+            >
+              <Send className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       </form>
     </div>

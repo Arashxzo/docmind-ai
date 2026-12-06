@@ -15,6 +15,13 @@
       "when": 1796478457549,
       "tag": "0001_phase6_embeddings_pgvector",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796544194410,
+      "tag": "0002_phase7_chat_providers",
+      "breakpoints": true
     }
   ]
 }

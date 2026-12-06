@@ -19,7 +19,9 @@ export interface ChatMessage {
   contextDocumentIds?: string[];
   isPhase1Notice?: boolean;
   isError?: boolean;
+  errorCode?: string;
   failedPrompt?: string;
+  isStreaming?: boolean;
 }
 
 export interface Conversation {

@@ -17,21 +17,34 @@ import {
   Plus,
   RotateCcw,
   Send,
+  Settings,
+  Square,
 } from 'lucide-react';
 import { useWorkspace } from '@/context/WorkspaceContext';
 import { buildSuggestedQuestions } from '@/lib/metrics';
 import { formatTimeLabel } from '@/lib/format';
 import { EmptyState } from '@/components/common/EmptyState';
-import { buttonClasses, SURFACE_CARD_CLASS } from '@/components/ui/primitives';
+import { MarkdownRenderer } from '@/components/chat/MarkdownRenderer';
+import { buttonClasses } from '@/components/ui/primitives';
+
+interface EmbeddingDocStatusRow {
+  documentId: string;
+  jobStatus: string;
+  readyChunks: number;
+  totalChunks: number;
+}
 
 export function ChatWorkspaceView({ conversationId }: { conversationId: string }) {
   const router = useRouter();
   const {
     documents,
     conversations,
+    backendMode,
+    authStatus,
     loadingConversationId,
     updateConversationDocuments,
     sendMessage,
+    stopGeneration,
     retryFailedMessage,
     createConversation,
     openUploadModal,
@@ -44,14 +57,53 @@ export function ChatWorkspaceView({ conversationId }: { conversationId: string }
 
   const [prompt, setPrompt] = useState('');
   const [selectorOpen, setSelectorOpen] = useState(false);
-  const [simulateNextError, setSimulateNextError] = useState(false);
+  const [embeddingStatusByDoc, setEmbeddingStatusByDoc] = useState<
+    Record<string, EmbeddingDocStatusRow>
+  >({});
+  const [embeddingProviderReady, setEmbeddingProviderReady] = useState<boolean | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const selectorRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [conversation?.messages.length, loadingConversationId]);
+  }, [
+    conversation?.messages.length,
+    conversation?.messages[conversation.messages.length - 1]?.content,
+    loadingConversationId,
+  ]);
+
+  useEffect(() => {
+    if (!backendMode || authStatus !== 'authenticated') {
+      setEmbeddingStatusByDoc({});
+      setEmbeddingProviderReady(null);
+      return;
+    }
+
+    let active = true;
+    void fetch('/api/embeddings/documents', { cache: 'no-store' })
+      .then(async (res) => {
+        if (!active || !res.ok) return;
+        const data = (await res.json().catch(() => null)) as {
+          activeFingerprint?: string | null;
+          documents?: EmbeddingDocStatusRow[];
+        } | null;
+        if (!active || !data) return;
+        setEmbeddingProviderReady(Boolean(data.activeFingerprint));
+        const map: Record<string, EmbeddingDocStatusRow> = {};
+        if (Array.isArray(data.documents)) {
+          for (const row of data.documents) {
+            map[row.documentId] = row;
+          }
+        }
+        setEmbeddingStatusByDoc(map);
+      })
+      .catch(() => undefined);
+
+    return () => {
+      active = false;
+    };
+  }, [backendMode, authStatus, documents.length, conversationId]);
 
   useEffect(() => {
     if (!selectorOpen) return;
@@ -104,6 +156,14 @@ export function ChatWorkspaceView({ conversationId }: { conversationId: string }
   const suggestedQuestions = buildSuggestedQuestions(selectedDocuments);
   const isLoading = loadingConversationId === conversation.id;
 
+  const unindexedSelectedDocs =
+    backendMode && embeddingProviderReady !== null
+      ? selectedDocuments.filter((doc) => {
+          const st = embeddingStatusByDoc[doc.id];
+          return doc.status !== 'ready' || !st || st.readyChunks === 0;
+        })
+      : [];
+
   const toggleDocumentScope = (docId: string) => {
     const exists = selectedDocIds.includes(docId);
     const nextIds = exists
@@ -117,16 +177,55 @@ export function ChatWorkspaceView({ conversationId }: { conversationId: string }
     if (!prompt.trim() || isLoading) return;
     const text = prompt;
     setPrompt('');
-    const shouldFail = simulateNextError;
-    setSimulateNextError(false);
-    await sendMessage(conversation.id, text, selectedDocIds, {
-      simulateError: shouldFail,
-    });
+    await sendMessage(conversation.id, text, selectedDocIds);
   };
 
   const handleSelectSuggestion = (question: string) => {
     setPrompt(question);
     textareaRef.current?.focus();
+  };
+
+  const renderErrorActionLink = (errorCode?: string) => {
+    if (!errorCode) return null;
+    if (
+      errorCode === 'CHAT_NOT_CONFIGURED' ||
+      errorCode === 'MISSING_API_KEY' ||
+      errorCode === 'INVALID_CREDENTIALS' ||
+      errorCode === 'MODEL_UNAVAILABLE'
+    ) {
+      return (
+        <Link
+          href="/settings#chat-providers"
+          className="min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1.5 rounded-md border border-[var(--dm-border-strong)] bg-[var(--dm-bg-surface)] hover:bg-[var(--dm-bg-elevated)] px-3 py-1.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 transition-colors"
+        >
+          <Settings className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>Configure Chat LLM</span>
+        </Link>
+      );
+    }
+    if (errorCode === 'EMBEDDING_NOT_CONFIGURED') {
+      return (
+        <Link
+          href="/settings#embedding-providers"
+          className="min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1.5 rounded-md border border-[var(--dm-border-strong)] bg-[var(--dm-bg-surface)] hover:bg-[var(--dm-bg-elevated)] px-3 py-1.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 transition-colors"
+        >
+          <Settings className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>Configure Embeddings</span>
+        </Link>
+      );
+    }
+    if (errorCode === 'DOCUMENT_NOT_INDEXED' || errorCode === 'EMPTY_DOCUMENT_CONTEXT') {
+      return (
+        <Link
+          href="/documents"
+          className="min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1.5 rounded-md border border-[var(--dm-border-strong)] bg-[var(--dm-bg-surface)] hover:bg-[var(--dm-bg-elevated)] px-3 py-1.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 transition-colors"
+        >
+          <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>Manage &amp; Index PDFs</span>
+        </Link>
+      );
+    }
+    return null;
   };
 
   return (
@@ -224,6 +323,8 @@ export function ChatWorkspaceView({ conversationId }: { conversationId: string }
                 ) : (
                   documents.map((doc) => {
                     const checked = selectedDocIds.includes(doc.id);
+                    const emb = embeddingStatusByDoc[doc.id];
+                    const isIndexed = emb && emb.readyChunks > 0;
                     return (
                       <button
                         key={doc.id}
@@ -246,6 +347,11 @@ export function ChatWorkspaceView({ conversationId }: { conversationId: string }
                           </div>
                           <div className="text-[11px] text-zinc-500 dark:text-zinc-400 font-mono-tabular truncate">
                             {doc.fileName} · {doc.pageCount} pp.
+                            {backendMode && emb
+                              ? isIndexed
+                                ? ` · ${emb.readyChunks} vectors`
+                                : ' · Not indexed'
+                              : ''}
                           </div>
                         </div>
                       </button>
@@ -270,22 +376,51 @@ export function ChatWorkspaceView({ conversationId }: { conversationId: string }
 
       {/* Active Document Scope Links */}
       {selectedDocuments.length > 0 && (
-        <div className="py-1.5 border-b border-[var(--dm-border)] flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-500 dark:text-zinc-400 shrink-0">
-          <span className="font-medium text-zinc-700 dark:text-zinc-300">Sources:</span>
-          {selectedDocuments.map((doc) => (
-            <Link
-              key={doc.id}
-              href={`/documents/${doc.id}`}
-              className="inline-flex min-h-[36px] sm:min-h-[28px] items-center gap-1 hover:text-amber-700 dark:hover:text-amber-400 transition-colors"
-            >
-              <FileText className="h-3 w-3 shrink-0" aria-hidden="true" />
-              <span className="truncate max-w-[200px]">{doc.fileName}</span>
-            </Link>
-          ))}
+        <div className="py-1.5 border-b border-[var(--dm-border)] flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500 dark:text-zinc-400 shrink-0">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
+            <span className="font-medium text-zinc-700 dark:text-zinc-300">Sources:</span>
+            {selectedDocuments.map((doc) => {
+              const emb = embeddingStatusByDoc[doc.id];
+              const notIndexed =
+                backendMode && embeddingProviderReady && (!emb || emb.readyChunks === 0);
+              return (
+                <Link
+                  key={doc.id}
+                  href={`/documents/${doc.id}`}
+                  className="inline-flex min-h-[36px] sm:min-h-[28px] items-center gap-1 hover:text-amber-700 dark:hover:text-amber-400 transition-colors"
+                >
+                  <FileText className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  <span className="truncate max-w-[180px]">{doc.fileName}</span>
+                  {notIndexed && (
+                    <span className="text-[10px] font-mono-tabular text-amber-700 dark:text-amber-400">
+                      (unindexed)
+                    </span>
+                  )}
+                </Link>
+              );
+            })}
+          </div>
         </div>
       )}
 
-      {/* Research Thread Messages (No decorative bubbles) */}
+      {/* Indexing Warning Banner when selected backend PDFs lack embeddings */}
+      {backendMode && unindexedSelectedDocs.length > 0 && (
+        <div className="mt-2.5 rounded-md border border-amber-700/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <span>
+            {embeddingProviderReady === false
+              ? 'Configure an online embedding provider in Settings and index these PDFs before running vector RAG.'
+              : `${unindexedSelectedDocs.length} selected PDF(s) have no vector embeddings yet under your active model.`}
+          </span>
+          <Link
+            href={embeddingProviderReady === false ? '/settings#embedding-providers' : '/documents'}
+            className="font-medium underline underline-offset-2 shrink-0"
+          >
+            {embeddingProviderReady === false ? 'Open Settings' : 'Index in Documents'}
+          </Link>
+        </div>
+      )}
+
+      {/* Research Thread Messages */}
       <div className="flex-1 min-h-0 overflow-y-auto py-4 sm:py-6">
         {conversation.messages.length === 0 ? (
           <div className="py-4 sm:py-8 space-y-6">
@@ -296,10 +431,10 @@ export function ChatWorkspaceView({ conversationId }: { conversationId: string }
                 </div>
                 <div className="space-y-1">
                   <h2 className="font-display text-sm sm:text-base font-semibold text-zinc-900 dark:text-zinc-100">
-                    Document-scoped research thread
+                    Document-scoped RAG research thread
                   </h2>
                   <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed max-w-[66ch]">
-                    Select PDFs above and enter a question below. In Phase 1, your prompt and document scope are recorded cleanly without fabricating AI answers.
+                    Select indexed PDFs above and ask a question below. DocMind retrieves matching chunks via pgvector and synthesizes a grounded answer with clickable page-level citations from your configured cloud LLM.
                   </p>
                 </div>
               </div>
@@ -373,11 +508,15 @@ export function ChatWorkspaceView({ conversationId }: { conversationId: string }
                           {isUser
                             ? 'You'
                             : msg.isError
-                              ? 'Retrieval Error'
-                              : msg.isPhase1Notice
-                                ? 'DocMind Phase 1 Notice'
-                                : 'DocMind AI'}
+                              ? 'RAG Error'
+                              : 'DocMind AI'}
                         </span>
+                        {msg.isStreaming && (
+                          <Loader2
+                            className="h-3 w-3 animate-spin text-amber-700 dark:text-amber-400"
+                            aria-hidden="true"
+                          />
+                        )}
                       </span>
                     </div>
 
@@ -388,28 +527,42 @@ export function ChatWorkspaceView({ conversationId }: { conversationId: string }
 
                   {/* Readable prose column */}
                   <div
-                    className={`pl-7 max-w-[72ch] text-sm sm:text-[15px] leading-relaxed whitespace-pre-wrap break-words ${
+                    className={`pl-7 max-w-[72ch] text-sm sm:text-[15px] leading-relaxed break-words ${
                       isUser
-                        ? 'font-medium text-zinc-900 dark:text-zinc-100'
+                        ? 'font-medium text-zinc-900 dark:text-zinc-100 whitespace-pre-wrap'
                         : msg.isError
-                          ? 'text-red-800 dark:text-red-200'
+                          ? 'text-red-800 dark:text-red-200 whitespace-pre-wrap'
                           : 'text-zinc-700 dark:text-zinc-300'
                     }`}
                   >
-                    {msg.content}
+                    {isUser || msg.isError ? (
+                      msg.content
+                    ) : msg.content.length === 0 && msg.isStreaming ? (
+                      <span className="text-zinc-500 dark:text-zinc-400 italic">
+                        Retrieving relevant document chunks...
+                      </span>
+                    ) : (
+                      <MarkdownRenderer
+                        content={msg.content}
+                        citations={msg.citations}
+                      />
+                    )}
                   </div>
 
-                  {/* Error retry control */}
-                  {msg.isError && msg.failedPrompt && (
-                    <div className="pl-7 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => retryFailedMessage(conversation.id, msg.id)}
-                        className="min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1.5 rounded-md border border-red-600/35 bg-red-500/10 hover:bg-red-500/20 px-3 py-1.5 text-xs font-medium text-red-700 dark:text-red-200 transition-colors cursor-pointer"
-                      >
-                        <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Retry Request</span>
-                      </button>
+                  {/* Error retry & guidance controls */}
+                  {msg.isError && (
+                    <div className="pl-7 pt-1 flex flex-wrap items-center gap-2">
+                      {msg.failedPrompt && (
+                        <button
+                          type="button"
+                          onClick={() => retryFailedMessage(conversation.id, msg.id)}
+                          className="min-h-[44px] sm:min-h-[32px] inline-flex items-center gap-1.5 rounded-md border border-red-600/35 bg-red-500/10 hover:bg-red-500/20 px-3 py-1.5 text-xs font-medium text-red-700 dark:text-red-200 transition-colors cursor-pointer"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Retry Request</span>
+                        </button>
+                      )}
+                      {renderErrorActionLink(msg.errorCode)}
                     </div>
                   )}
 
@@ -417,7 +570,7 @@ export function ChatWorkspaceView({ conversationId }: { conversationId: string }
                   {msg.citations && msg.citations.length > 0 && (
                     <div className="pl-7 pt-2 space-y-2">
                       <div className="text-[11px] font-medium uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
-                        References
+                        Sources &amp; Page Citations
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-w-[72ch]">
                         {msg.citations.map((cit, idx) => (
@@ -449,18 +602,25 @@ export function ChatWorkspaceView({ conversationId }: { conversationId: string }
               );
             })}
 
-            {isLoading && (
-              <div aria-live="polite" className="py-5 flex items-center gap-2.5 text-sm text-zinc-600 dark:text-zinc-300">
-                <Loader2 className="h-4 w-4 animate-spin text-amber-700 dark:text-amber-400" aria-hidden="true" />
-                <span>Validating document scope...</span>
-              </div>
-            )}
+            {isLoading &&
+              !conversation.messages.some((m) => m.isStreaming) && (
+                <div
+                  aria-live="polite"
+                  className="py-5 flex items-center gap-2.5 text-sm text-zinc-600 dark:text-zinc-300"
+                >
+                  <Loader2
+                    className="h-4 w-4 animate-spin text-amber-700 dark:text-amber-400"
+                    aria-hidden="true"
+                  />
+                  <span>Searching document vectors and synthesizing grounded answer...</span>
+                </div>
+              )}
             <div ref={messagesEndRef} />
           </div>
         )}
       </div>
 
-      {/* Fixed/Anchored Minimal Composer (positioned cleanly above mobile keyboard) */}
+      {/* Anchored Composer */}
       <form
         onSubmit={handleSubmit}
         className="bg-[var(--dm-bg-canvas)] py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-[var(--dm-border)] shrink-0"
@@ -477,30 +637,43 @@ export function ChatWorkspaceView({ conversationId }: { conversationId: string }
                 void handleSubmit();
               }
             }}
-            placeholder="Ask a question about your selected PDFs..."
+            placeholder={
+              selectedDocuments.length === 0
+                ? 'Select at least one PDF above, then ask a question...'
+                : 'Ask a grounded question about your selected PDFs...'
+            }
             aria-label="Message input"
             className="w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1.5 text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:outline-none"
           />
 
           <div className="flex items-center justify-between gap-3 px-3 pb-2 pt-1">
-            <label className="min-h-[44px] sm:min-h-[36px] inline-flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={simulateNextError}
-                onChange={(e) => setSimulateNextError(e.target.checked)}
-                className="h-4 w-4 rounded border-zinc-400 text-zinc-900 focus:ring-zinc-500"
-              />
-              <span>Simulate retrieval error</span>
-            </label>
+            <span className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+              {selectedDocuments.length > 0
+                ? `Searching ${selectedDocuments.length} ${selectedDocuments.length === 1 ? 'document' : 'documents'} · Page-level citations enabled`
+                : 'Scope PDFs in Document Context above'}
+            </span>
 
-            <button
-              type="submit"
-              disabled={!prompt.trim() || isLoading}
-              className={buttonClasses('primary', 'sm', 'px-4')}
-            >
-              <Send className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Send</span>
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              {isLoading ? (
+                <button
+                  type="button"
+                  onClick={() => stopGeneration(conversation.id)}
+                  className={buttonClasses('secondary', 'sm', 'px-3.5')}
+                >
+                  <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+                  <span>Stop</span>
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={!prompt.trim()}
+                  className={buttonClasses('primary', 'sm', 'px-4')}
+                >
+                  <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Send</span>
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </form>

@@ -16,6 +16,7 @@ By default, local development uses **PostgreSQL 16** for relational persistence 
   - Production/External: AWS S3, Cloudflare R2, Backblaze B2, or any S3-compatible service
 - **PDF Ingestion**: Client-side PDF.js (`pdfjs-dist`) validation, page-ordered text extraction, normalization, and chunking (`src/lib/pdf/`)
 - **Cloud Embeddings & Semantic Retrieval**: Provider-agnostic online cloud embedding layer (`src/lib/embeddings/`) + `pgvector` cosine similarity search (`src/lib/rag/search.ts`) following a **Bring Your Own API Key (BYO API Key)** model
+- **Production RAG Chat & Citations**: Provider-agnostic online cloud LLM completion & SSE streaming (`src/lib/chat/`, `/api/chat`) with clickable page-level citations and strict separation from embedding models
 - **Local Fallback Mode**: Automatically falls back to browser IndexedDB when backend environment variables are not configured
 
 ---
@@ -153,6 +154,17 @@ The bucket remains **private** by default. Authenticated users only access PDFs 
 | `EMBEDDING_VERSION` | Optional | `v1` | Optional collection version tag for forced re-indexing |
 | `EMBEDDING_CUSTOM_HEADERS` | Optional | — | JSON object of extra HTTP headers for global provider |
 | `EMBEDDING_PROVIDER_OPTIONS` | Optional | — | JSON object of adapter-specific options (e.g. `requestFormat`, `authScheme`) |
+| `CHAT_ALLOW_PERSONAL_PROVIDERS` | Optional | `true` | Allow users to configure personal online chat LLM API keys in `/settings` |
+| `CHAT_PROVIDER` | Optional | `openai-compatible` or `http` | Global admin cloud chat LLM adapter ID |
+| `CHAT_BASE_URL` | Optional | `https://openrouter.ai/api/v1` | Global HTTPS cloud chat completion API base URL |
+| `CHAT_ENDPOINT_PATH` | Optional | `/chat/completions` | Endpoint path appended to `CHAT_BASE_URL` |
+| `CHAT_API_KEY` | Optional | — | Global cloud chat LLM API key (BYO key) |
+| `CHAT_MODEL` | Optional | `openai/gpt-4o-mini` | Generative chat model ID (must NOT be an embedding model) |
+| `CHAT_TIMEOUT` | Optional | `60000` | Chat request timeout in milliseconds |
+| `CHAT_MAX_OUTPUT_TOKENS` | Optional | `1200` | Maximum assistant output tokens per turn |
+| `CHAT_TEMPERATURE` | Optional | `0.2` | Sampling temperature (`0`–`2`) |
+| `CHAT_CUSTOM_HEADERS` | Optional | — | JSON object of extra HTTP headers for global chat provider |
+| `CHAT_PROVIDER_OPTIONS` | Optional | — | JSON object of adapter-specific chat options (e.g. `extraBody`, `responseTextPath`) |
 
 ---
 
@@ -317,4 +329,51 @@ npm run db:migrate
 - **`EMBEDDING_NOT_CONFIGURED` during search**: Configure a personal provider in `/settings` or `EMBEDDING_*` variables in `.env.local`, then click **Index** on ready documents or **Re-embed Ready Documents** in `/settings`.
 - **`INVALID_CREDENTIALS` / `RATE_LIMITED` / `DIMENSION_MISMATCH`**: Use **Test Connection** in `/settings` to inspect latency, HTTP error mapping, and exact returned dimensionality before re-indexing.
 - **Partial indexing or interrupted jobs**: Click **Index** / **Retry Index** on a document—chunks already marked `ready` with matching SHA-256 `content_hash` are skipped automatically so only remaining chunks are sent to your provider.
+
+---
+
+## Phase 7 — Production AI Chat, RAG Retrieval & Page-Level Citations
+
+### Separate Embedding vs. Generative Chat LLM Providers
+
+DocMind AI keeps **embedding models** and **generative chat completion models** strictly separate:
+- **Embeddings** (`EMBEDDING_*` or `/settings#embedding-providers`) vectorize PDF chunks and search queries into PostgreSQL `pgvector` (e.g. `nvidia/nemotron-3.5-embed-1b:free` at `2048` dimensions).
+- **Chat LLM** (`CHAT_*` or `/settings#chat-providers`) synthesizes grounded answers from retrieved `<document_context>` passages (e.g. `openai/gpt-4o-mini`, `anthropic/claude-3.5-sonnet`, or `gpt-4o-mini`).
+- Passing an embedding model identifier into chat settings is rejected automatically at validation time.
+
+Like embeddings, chat providers are **online-only and BYO API Key**: local inference endpoints (Ollama, `localhost`, loopback/RFC1918/metadata IPs) and unencrypted `http://` URLs are rejected.
+
+### Database Migration (`0002_phase7_chat_providers.sql`)
+
+If upgrading an existing Phase 6 database, apply the new chat provider migration:
+
+```bash
+npm run db:migrate
+```
+
+This adds the `chat_providers` table with AES-256-GCM encrypted API keys/custom headers (`encrypted_api_key`, `encrypted_custom_headers`), generation defaults (`max_output_tokens`, `temperature`, `timeout_ms`), and diagnostic status columns.
+
+### Supported Cloud Chat Provider Examples
+
+1. **OpenRouter**:
+   - Adapter ID: `openai-compatible`
+   - Base URL: `https://openrouter.ai/api/v1`
+   - Endpoint Path: `/chat/completions`
+   - Model: `openai/gpt-4o-mini` (or any chat model available on your OpenRouter account)
+2. **OpenAI**:
+   - Adapter ID: `openai-compatible`
+   - Base URL: `https://api.openai.com/v1`
+   - Endpoint Path: `/chat/completions`
+   - Model: `gpt-4o-mini`
+3. **Generic Cloud HTTP Endpoint (`http`)**:
+   - Supports custom auth headers (`authHeaderName`, `authScheme`), merged `extraBody` fields, and `responseTextPath` dot-path text extraction via `providerOptions`.
+
+### End-to-End RAG Pipeline & Streaming Flow
+
+1. **Ownership & Indexing Gate**: `POST /api/chat` verifies Better Auth session ownership on both the conversation and all selected `documentIds`, resolves effective chat and embedding configurations (`Personal > Global`), and verifies the selected PDFs have vector embeddings under the active embedding collection (`DOCUMENT_NOT_INDEXED` otherwise).
+2. **Semantic Retrieval (`pgvector`)**: Embeds the user question and retrieves the top `settings.ai.maxContextChunks` passages scoped strictly to the selected ready PDFs (`src/lib/rag/search.ts`).
+3. **Prompt Injection Defense & Grounding**: Untrusted PDF text is sanitized (`sanitizeUntrustedDocumentText`) and wrapped inside `<document_context>` blocks with strict citation instructions (`strict` vs `balanced` citation policy).
+4. **SSE Streaming & Atomic Persistence**: Streams incremental token deltas over Server-Sent Events (`meta` -> `delta` -> `done`), supports client-side abort (`Stop` button -> `AbortController` -> `STREAM_INTERRUPTED`), and atomically persists completed user/assistant turns and `SourceCitation[]` page links to PostgreSQL (`conversations` + `chat_messages`). Aborted or errored streams are never persisted as false completed answers.
+5. **Interactive Citations & Safe Markdown**: Assistant replies render via an XSS-safe pure-React Markdown renderer (`src/components/chat/MarkdownRenderer.tsx`) with clickable `[1]` badges and source cards that jump directly to `/documents/[id]?page=N` or scroll/switch pages inline in split PDF view.
+
 

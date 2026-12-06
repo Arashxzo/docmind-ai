@@ -7,6 +7,7 @@ import { CheckCircle2, LogOut, RotateCcw, Save } from 'lucide-react';
 import { DEFAULT_WORKSPACE_SETTINGS } from '@/data/seed';
 import { useWorkspace } from '@/context/WorkspaceContext';
 import { PageHeader } from '@/components/common/PageHeader';
+import { ChatProviderSection } from '@/components/settings/ChatProviderSection';
 import { EmbeddingProviderSection } from '@/components/settings/EmbeddingProviderSection';
 import {
   buttonClasses,
@@ -220,10 +221,10 @@ export function SettingsView() {
       <section className={`${SURFACE_CARD_CLASS} overflow-hidden`}>
         <div className="px-4 sm:px-5 py-3.5 border-b border-[var(--dm-border)]">
           <h2 className="font-display text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-            AI & Retrieval Preferences
+            AI &amp; Retrieval Preferences
           </h2>
           <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-            Target RAG configuration ready for Phase 2 inference wiring.
+            Control vector context retrieval, citation grounding strictness, and response streaming.
           </p>
         </div>
 
@@ -328,7 +329,7 @@ export function SettingsView() {
                   Stream assistant responses
                 </div>
                 <div className="text-xs text-zinc-500 dark:text-zinc-400">
-                  Enable incremental token streaming when Phase 2 endpoint connects
+                  Stream incremental assistant tokens live from your configured cloud LLM
                 </div>
               </div>
               <input
@@ -456,6 +457,7 @@ export function SettingsView() {
       </form>
 
       <EmbeddingProviderSection />
+      <ChatProviderSection />
     </div>
   );
 }

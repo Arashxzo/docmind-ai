@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { ChatProviderError } from '@/lib/chat/types';
 import { EnvironmentConfigurationError } from '@/lib/config/env';
 import { EmbeddingProviderError } from '@/lib/embeddings/types';
 import {
@@ -101,6 +102,34 @@ export function toSafeApiErrorResponse(
       INVALID_RESPONSE: 502,
       DIMENSION_MISMATCH: 422,
       PROVIDER_ERROR: 502,
+    };
+    return NextResponse.json(
+      {
+        error: redactSecretsFromText(err.message),
+        code: err.code,
+        providerId: err.providerId,
+        retryable: err.retryable,
+        ...(err.retryAfterMs !== undefined ? { retryAfterMs: err.retryAfterMs } : {}),
+      },
+      { status: statusMap[err.code] ?? 502 },
+    );
+  }
+
+  if (err instanceof ChatProviderError) {
+    const statusMap: Record<ChatProviderError['code'], number> = {
+      CHAT_NOT_CONFIGURED: 422,
+      INVALID_CONFIG: 400,
+      MISSING_API_KEY: 400,
+      INVALID_CREDENTIALS: 401,
+      MODEL_UNAVAILABLE: 400,
+      RATE_LIMITED: 429,
+      TIMEOUT: 504,
+      NETWORK_ERROR: 502,
+      INVALID_RESPONSE: 502,
+      STREAM_INTERRUPTED: 502,
+      PROVIDER_ERROR: 502,
+      DOCUMENT_NOT_INDEXED: 422,
+      EMPTY_DOCUMENT_CONTEXT: 400,
     };
     return NextResponse.json(
       {

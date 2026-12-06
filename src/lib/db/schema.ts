@@ -2,6 +2,7 @@ import {
   bigint,
   boolean,
   customType,
+  doublePrecision,
   index,
   integer,
   jsonb,
@@ -474,6 +475,47 @@ export const documentEmbeddingJobs = pgTable(
   ],
 );
 
+// ============================================================================
+// Phase 7 — Online Cloud Chat LLM Providers (BYO Cloud Credentials)
+// ============================================================================
+
+export const chatProviders = pgTable(
+  'chat_providers',
+  {
+    id: text('id').primaryKey(),
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .unique()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    workspaceId: text('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    providerId: text('provider_id').notNull(),
+    displayName: text('display_name').notNull(),
+    baseUrl: text('base_url').notNull(),
+    endpointPath: text('endpoint_path').notNull().default('/chat/completions'),
+    encryptedApiKey: text('encrypted_api_key'),
+    apiKeyHint: text('api_key_hint'),
+    model: text('model').notNull(),
+    timeoutMs: integer('timeout_ms').notNull().default(60000),
+    maxOutputTokens: integer('max_output_tokens').notNull().default(1200),
+    temperature: doublePrecision('temperature').notNull().default(0.2),
+    encryptedCustomHeaders: text('encrypted_custom_headers'),
+    customHeaderNames: jsonb('custom_header_names').$type<string[]>().notNull().default([]),
+    providerOptions: jsonb('provider_options')
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default({}),
+    isEnabled: boolean('is_enabled').notNull().default(true),
+    lastTestedAt: timestamp('last_tested_at', { withTimezone: true }),
+    lastTestStatus: text('last_test_status'),
+    lastTestError: text('last_test_error'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('chat_providers_workspace_idx').on(table.workspaceId)],
+);
+
 export const schema = {
   user,
   session,
@@ -490,4 +532,5 @@ export const schema = {
   embeddingCollections,
   documentChunkEmbeddings,
   documentEmbeddingJobs,
+  chatProviders,
 };

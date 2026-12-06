@@ -15,7 +15,6 @@ import {
   SEED_DOCUMENTS,
 } from '@/data/seed';
 import { authClient } from '@/lib/auth/client';
-import { phase1ChatAdapter } from '@/lib/chatAdapter';
 import type { BackendReadiness } from '@/lib/config/env';
 import { computeWorkspaceMetrics, type WorkspaceMetrics } from '@/lib/metrics';
 import {
@@ -39,6 +38,7 @@ import {
   isProcessingStatus,
   type PdfChunk,
   type PdfDocument,
+  type SourceCitation,
   type WorkspaceSettings,
 } from '@/types';
 
@@ -93,8 +93,8 @@ interface WorkspaceContextValue {
     conversationId: string,
     prompt: string,
     selectedDocumentIds: string[],
-    options?: { simulateError?: boolean },
   ) => Promise<void>;
+  stopGeneration: (conversationId: string) => void;
   retryFailedMessage: (conversationId: string, failedMessageId: string) => Promise<void>;
   updateSettings: (next: WorkspaceSettings) => void;
 }
@@ -119,13 +119,24 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [loadingConversationId, setLoadingConversationId] = useState<string | null>(null);
 
   const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const chatAbortControllersRef = useRef<Map<string, AbortController>>(new Map());
   const documentsRef = useRef<PdfDocument[]>(documents);
+  const conversationsRef = useRef<Conversation[]>(conversations);
+  const settingsRef = useRef<WorkspaceSettings>(settings);
   const backendModeRef = useRef(backendMode);
   const pendingConvCreatesRef = useRef<Map<string, Promise<void>>>(new Map());
 
   useEffect(() => {
     documentsRef.current = documents;
   }, [documents]);
+
+  useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
 
   useEffect(() => {
     backendModeRef.current = backendMode;
@@ -357,14 +368,19 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     };
   }, [hydrateBackendWorkspace, hydrateLocalFallback]);
 
-  // Abort active PDF.js workers if provider unmounts
+  // Abort active PDF.js & chat stream controllers if provider unmounts
   useEffect(() => {
     const controllers = abortControllersRef.current;
+    const chatControllers = chatAbortControllersRef.current;
     return () => {
       for (const controller of controllers.values()) {
         controller.abort();
       }
       controllers.clear();
+      for (const controller of chatControllers.values()) {
+        controller.abort();
+      }
+      chatControllers.clear();
     };
   }, []);
 
@@ -741,19 +757,36 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
-  const sendMessage = useCallback(
-    async (
-      conversationId: string,
-      prompt: string,
-      selectedDocumentIds: string[],
-      options?: { simulateError?: boolean },
-    ) => {
+  const stopGeneration = useCallback((conversationId: string) => {
+    const controller = chatAbortControllersRef.current.get(conversationId);
+    if (controller) {
+      controller.abort();
+      chatAbortControllersRef.current.delete(conversationId);
+    }
+  }, []);
+
+  const executeChatTurn = useCallback(
+    async (params: {
+      conversationId: string;
+      prompt: string;
+      selectedDocumentIds: string[];
+      appendUserMessage: boolean;
+    }) => {
+      const { conversationId, prompt, selectedDocumentIds, appendUserMessage } = params;
       const trimmed = prompt.trim();
       if (!trimmed) return;
 
+      const existingAbort = chatAbortControllersRef.current.get(conversationId);
+      if (existingAbort) {
+        existingAbort.abort();
+      }
+
       const now = new Date().toISOString();
+      const optimisticUserId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const streamingAssistantId = `msg_stream_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
       const userMessage: ChatMessage = {
-        id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        id: optimisticUserId,
         conversationId,
         role: 'user',
         content: trimmed,
@@ -761,115 +794,308 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         contextDocumentIds: selectedDocumentIds,
       };
 
-      let computedNextTitle: string | undefined;
-
-      setConversations((prev) =>
-        prev.map((c) => {
-          if (c.id !== conversationId) return c;
-          const nextTitle =
-            c.messages.length === 0
+      if (appendUserMessage) {
+        setConversations((prev) =>
+          prev.map((c) => {
+            if (c.id !== conversationId) return c;
+            const hasRealMessages = c.messages.some((m) => !m.isError && !m.isPhase1Notice);
+            const nextTitle = !hasRealMessages
               ? trimmed.length > 54
                 ? `${trimmed.slice(0, 51)}...`
                 : trimmed
               : c.title;
-          computedNextTitle = c.messages.length === 0 ? nextTitle : undefined;
-          return {
-            ...c,
-            title: nextTitle,
-            documentIds: selectedDocumentIds,
-            messages: [...c.messages, userMessage],
-            updatedAt: now,
-          };
-        }),
-      );
-
-      setLoadingConversationId(conversationId);
-      const selectedDocs = documentsRef.current.filter((d) =>
-        selectedDocumentIds.includes(d.id),
-      );
-
-      try {
-        const reply = await phase1ChatAdapter.sendMessage({
-          conversationId,
-          prompt: trimmed,
-          selectedDocuments: selectedDocs,
-          simulateError: options?.simulateError,
-        });
-
-        setConversations((prev) =>
-          prev.map((c) =>
-            c.id === conversationId
-              ? {
-                  ...c,
-                  messages: [...c.messages, reply],
-                  updatedAt: reply.createdAt,
-                }
-              : c,
-          ),
+            return {
+              ...c,
+              title: nextTitle,
+              documentIds: selectedDocumentIds,
+              messages: [...c.messages, userMessage],
+              updatedAt: now,
+            };
+          }),
         );
+      }
 
-        if (backendModeRef.current) {
-          const pending = pendingConvCreatesRef.current.get(conversationId);
-          if (pending) await pending;
-          await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              nextTitle: computedNextTitle,
-              nextDocumentIds: selectedDocumentIds,
-              messages: [userMessage, reply],
-            }),
-          }).catch(() => undefined);
-        }
-      } catch (err) {
-        const errorMessage: ChatMessage = {
-          id: `msg_err_${Date.now()}`,
+      if (!backendModeRef.current) {
+        const noticeMsg: ChatMessage = {
+          id: `msg_notice_${Date.now()}`,
           conversationId,
           role: 'assistant',
           content:
-            err instanceof Error
-              ? err.message
-              : 'Unable to reach the retrieval service.',
+            'Live RAG synthesis requires PostgreSQL + pgvector backend persistence and configured cloud AI providers. Configure DATABASE_URL, BETTER_AUTH_SECRET, S3_*, and your cloud embedding & chat keys in Settings to query PDFs.',
           createdAt: new Date().toISOString(),
           isError: true,
+          errorCode: 'BACKEND_NOT_CONFIGURED',
           failedPrompt: trimmed,
           contextDocumentIds: selectedDocumentIds,
         };
         setConversations((prev) =>
           prev.map((c) =>
             c.id === conversationId
+              ? { ...c, messages: [...c.messages, noticeMsg], updatedAt: noticeMsg.createdAt }
+              : c,
+          ),
+        );
+        return;
+      }
+
+      const controller = new AbortController();
+      chatAbortControllersRef.current.set(conversationId, controller);
+      setLoadingConversationId(conversationId);
+
+      const streamingPlaceholder: ChatMessage = {
+        id: streamingAssistantId,
+        conversationId,
+        role: 'assistant',
+        content: '',
+        createdAt: new Date().toISOString(),
+        contextDocumentIds: selectedDocumentIds,
+        isStreaming: true,
+      };
+
+      const wantStream = settingsRef.current.ai.streamResponses;
+      if (wantStream) {
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === conversationId
+              ? { ...c, messages: [...c.messages, streamingPlaceholder] }
+              : c,
+          ),
+        );
+      }
+
+      try {
+        const pending = pendingConvCreatesRef.current.get(conversationId);
+        if (pending) await pending;
+
+        const res = await fetch('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            conversationId,
+            prompt: trimmed,
+            documentIds: selectedDocumentIds,
+            stream: wantStream,
+          }),
+          signal: controller.signal,
+        });
+
+        const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+
+        if (!res.ok) {
+          const payload = (await res.json().catch(() => null)) as {
+            error?: string;
+            code?: string;
+          } | null;
+          const err = new Error(
+            payload?.error || `RAG chat request failed with HTTP ${res.status}.`,
+          ) as Error & { code?: string };
+          err.code = payload?.code;
+          throw err;
+        }
+
+        if (contentType.includes('text/event-stream') && res.body) {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder('utf-8');
+          let buffer = '';
+          let finalized = false;
+
+          const handleEvent = (rawJson: string) => {
+            const event = JSON.parse(rawJson) as {
+              type?: 'meta' | 'delta' | 'done' | 'error';
+              citations?: SourceCitation[];
+              delta?: string;
+              userMessage?: ChatMessage;
+              assistantMessage?: ChatMessage;
+              nextTitle?: string;
+              error?: string;
+              code?: string;
+            };
+
+            if (event.type === 'meta') {
+              setConversations((prev) =>
+                prev.map((c) => {
+                  if (c.id !== conversationId) return c;
+                  const updatedMsgs = c.messages.map((m) => {
+                    if (m.id === optimisticUserId && event.userMessage) {
+                      return event.userMessage;
+                    }
+                    if (m.id === streamingAssistantId) {
+                      return {
+                        ...m,
+                        citations: event.citations?.length ? event.citations : m.citations,
+                      };
+                    }
+                    return m;
+                  });
+                  return {
+                    ...c,
+                    title: event.nextTitle || c.title,
+                    messages: updatedMsgs,
+                  };
+                }),
+              );
+            } else if (event.type === 'delta' && typeof event.delta === 'string') {
+              const deltaText = event.delta;
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === conversationId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === streamingAssistantId
+                            ? { ...m, content: `${m.content}${deltaText}` }
+                            : m,
+                        ),
+                      }
+                    : c,
+                ),
+              );
+            } else if (event.type === 'done' && event.assistantMessage) {
+              finalized = true;
+              const finalAssistant = event.assistantMessage;
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.id === conversationId
+                    ? {
+                        ...c,
+                        title: event.nextTitle || c.title,
+                        messages: c.messages.map((m) =>
+                          m.id === streamingAssistantId ? finalAssistant : m,
+                        ),
+                        updatedAt: finalAssistant.createdAt,
+                      }
+                    : c,
+                ),
+              );
+            } else if (event.type === 'error') {
+              const streamErr = new Error(
+                event.error || 'Streaming generation interrupted.',
+              ) as Error & { code?: string };
+              streamErr.code = event.code;
+              throw streamErr;
+            }
+          };
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const blocks = buffer.split(/\r?\n\r?\n/);
+            buffer = blocks.pop() ?? '';
+
+            for (const block of blocks) {
+              for (const line of block.split(/\r?\n/)) {
+                if (!line.startsWith('data:')) continue;
+                const dataStr = line.slice(5).trimStart();
+                if (!dataStr || dataStr === '[DONE]') continue;
+                handleEvent(dataStr);
+              }
+            }
+          }
+
+          if (!finalized) {
+            throw new Error('Response stream ended unexpectedly before completion.');
+          }
+        } else {
+          const data = (await res.json()) as {
+            userMessage?: ChatMessage;
+            assistantMessage?: ChatMessage;
+            nextTitle?: string;
+          };
+
+          if (!data.assistantMessage) {
+            throw new Error('Chat server returned an empty completion payload.');
+          }
+
+          const finalAssistant = data.assistantMessage;
+          setConversations((prev) =>
+            prev.map((c) => {
+              if (c.id !== conversationId) return c;
+              const replacedMsgs = c.messages
+                .filter((m) => m.id !== streamingAssistantId)
+                .map((m) =>
+                  m.id === optimisticUserId && data.userMessage ? data.userMessage : m,
+                );
+              return {
+                ...c,
+                title: data.nextTitle || c.title,
+                messages: [...replacedMsgs, finalAssistant],
+                updatedAt: finalAssistant.createdAt,
+              };
+            }),
+          );
+        }
+      } catch (err) {
+        const isAborted =
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === 'AbortError');
+        const errorCode =
+          err && typeof err === 'object' && 'code' in err && typeof err.code === 'string'
+            ? err.code
+            : isAborted
+              ? 'STREAM_CANCELLED'
+              : undefined;
+        const messageText = isAborted
+          ? 'Response generation was stopped before completion.'
+          : err instanceof Error
+            ? err.message
+            : 'Unable to reach the RAG chat service.';
+
+        const errorMessage: ChatMessage = {
+          id: `msg_err_${Date.now()}`,
+          conversationId,
+          role: 'assistant',
+          content: messageText,
+          createdAt: new Date().toISOString(),
+          isError: true,
+          errorCode,
+          failedPrompt: trimmed,
+          contextDocumentIds: selectedDocumentIds,
+        };
+
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === conversationId
               ? {
                   ...c,
-                  messages: [...c.messages, errorMessage],
+                  messages: [
+                    ...c.messages.filter((m) => m.id !== streamingAssistantId),
+                    errorMessage,
+                  ],
                   updatedAt: errorMessage.createdAt,
                 }
               : c,
           ),
         );
-
-        if (backendModeRef.current) {
-          const pending = pendingConvCreatesRef.current.get(conversationId);
-          if (pending) await pending;
-          await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              nextTitle: computedNextTitle,
-              nextDocumentIds: selectedDocumentIds,
-              messages: [userMessage, errorMessage],
-            }),
-          }).catch(() => undefined);
-        }
       } finally {
+        if (chatAbortControllersRef.current.get(conversationId) === controller) {
+          chatAbortControllersRef.current.delete(conversationId);
+        }
         setLoadingConversationId((curr) => (curr === conversationId ? null : curr));
       }
     },
     [],
   );
 
+  const sendMessage = useCallback(
+    async (
+      conversationId: string,
+      prompt: string,
+      selectedDocumentIds: string[],
+    ) => {
+      await executeChatTurn({
+        conversationId,
+        prompt,
+        selectedDocumentIds,
+        appendUserMessage: true,
+      });
+    },
+    [executeChatTurn],
+  );
+
   const retryFailedMessage = useCallback(
     async (conversationId: string, failedMessageId: string) => {
-      const conv = conversations.find((c) => c.id === conversationId);
+      const conv = conversationsRef.current.find((c) => c.id === conversationId);
       const target = conv?.messages.find((m) => m.id === failedMessageId);
       if (!conv || !target?.failedPrompt) return;
 
@@ -887,44 +1113,14 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         ),
       );
 
-      setLoadingConversationId(conversationId);
-      const selectedDocs = documentsRef.current.filter((d) => docIds.includes(d.id));
-
-      try {
-        const reply = await phase1ChatAdapter.sendMessage({
-          conversationId,
-          prompt: promptToRetry,
-          selectedDocuments: selectedDocs,
-          simulateError: false,
-        });
-        setConversations((prev) =>
-          prev.map((c) =>
-            c.id === conversationId
-              ? {
-                  ...c,
-                  messages: [...c.messages, reply],
-                  updatedAt: reply.createdAt,
-                }
-              : c,
-          ),
-        );
-
-        if (backendModeRef.current) {
-          const pending = pendingConvCreatesRef.current.get(conversationId);
-          if (pending) await pending;
-          await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              messages: [reply],
-            }),
-          }).catch(() => undefined);
-        }
-      } finally {
-        setLoadingConversationId((curr) => (curr === conversationId ? null : curr));
-      }
+      await executeChatTurn({
+        conversationId,
+        prompt: promptToRetry,
+        selectedDocumentIds: docIds,
+        appendUserMessage: false,
+      });
     },
-    [conversations],
+    [executeChatTurn],
   );
 
   const updateSettings = useCallback((next: WorkspaceSettings) => {
@@ -972,6 +1168,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     deleteConversation,
     updateConversationDocuments,
     sendMessage,
+    stopGeneration,
     retryFailedMessage,
     updateSettings,
   };
